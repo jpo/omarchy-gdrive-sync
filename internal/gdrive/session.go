@@ -1,0 +1,286 @@
+package gdrive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/jpo/gdrive-sync/internal/config"
+	"github.com/jpo/gdrive-sync/internal/models"
+)
+
+const (
+	DefaultAuthURI   = "https://accounts.google.com/o/oauth2/v2/auth"
+	DefaultTokenURI  = "https://oauth2.googleapis.com/token"
+	DefaultRevokeURI = "https://oauth2.googleapis.com/revoke"
+	DefaultAPIBase   = "https://www.googleapis.com"
+	DriveScope       = "https://www.googleapis.com/auth/drive"
+)
+
+// OAuthCredentials holds Google Cloud Desktop OAuth 2.0 client credentials.
+type OAuthCredentials struct {
+	ClientID     string
+	ClientSecret string
+	AuthURI      string
+	TokenURI     string
+	RevokeURI    string
+}
+
+func (c OAuthCredentials) withDefaults() OAuthCredentials {
+	if c.AuthURI == "" {
+		c.AuthURI = DefaultAuthURI
+	}
+	if c.TokenURI == "" {
+		c.TokenURI = DefaultTokenURI
+	}
+	if c.RevokeURI == "" {
+		c.RevokeURI = DefaultRevokeURI
+	}
+	return c
+}
+
+// PersistedSession stores OAuth tokens and client metadata at rest (0600 inside 0700 dir)
+// so background sync and daemon refreshes run unattended without prompting 1Password.
+type PersistedSession struct {
+	AccountEmail string    `json:"account_email,omitempty"`
+	PermissionID string    `json:"permission_id,omitempty"`
+	ClientID     string    `json:"client_id"`
+	ClientSecret string    `json:"client_secret,omitempty"`
+	AccessToken  string    `json:"access_token"`
+	RefreshToken string    `json:"refresh_token"`
+	TokenType    string    `json:"token_type,omitempty"`
+	Expiry       time.Time `json:"expiry"`
+	Scope        string    `json:"scope,omitempty"`
+	TokenURI     string    `json:"token_uri,omitempty"`
+	RevokeURI    string    `json:"revoke_uri,omitempty"`
+	Generation   string    `json:"generation,omitempty"`
+}
+
+var (
+	sessionGenMu  sync.Mutex
+	sessionDirGen = map[string]uint64{}
+)
+
+func normalizedSessionDir(sessionDir string) string {
+	if sessionDir == "" {
+		sessionDir = config.GetSessionDir()
+	}
+	if abs, err := filepath.Abs(sessionDir); err == nil {
+		return abs
+	}
+	return filepath.Clean(sessionDir)
+}
+
+func getSessionClearGen(dir string) uint64 {
+	sessionGenMu.Lock()
+	defer sessionGenMu.Unlock()
+	return sessionDirGen[dir]
+}
+
+func bumpSessionClearGen(dir string) {
+	sessionGenMu.Lock()
+	defer sessionGenMu.Unlock()
+	sessionDirGen[dir]++
+}
+
+// SessionFilePath returns the path to the persisted OAuth session JSON file.
+func SessionFilePath(sessionDir string) string {
+	if sessionDir == "" {
+		sessionDir = config.GetSessionDir()
+	}
+	return filepath.Join(sessionDir, "oauth.json")
+}
+
+// HasCachedSession returns true if a non-empty OAuth session file exists in sessionDir.
+func HasCachedSession(sessionDir string) bool {
+	p := SessionFilePath(sessionDir)
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+// LoadSession reads the persisted OAuth session from sessionDir.
+func LoadSession(sessionDir string) (*PersistedSession, error) {
+	p := SessionFilePath(sessionDir)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &models.AuthRequiredError{
+				Msg: "no cached Google Drive OAuth session found; run 'gdrive-sync login'",
+				Err: err,
+			}
+		}
+		return nil, err
+	}
+	var sess PersistedSession
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		return nil, &models.AuthRequiredError{
+			Msg: "cached OAuth session is corrupt; run 'gdrive-sync login'",
+			Err: err,
+		}
+	}
+	if sess.ClientID == "" || (sess.RefreshToken == "" && sess.AccessToken == "") {
+		return nil, &models.AuthRequiredError{
+			Msg: "cached OAuth session is incomplete; run 'gdrive-sync login'",
+		}
+	}
+	return &sess, nil
+}
+
+// SaveSession atomically writes sess to sessionDir/oauth.json with 0600 permissions inside a 0700 directory.
+func SaveSession(sessionDir string, sess *PersistedSession) error {
+	if sess == nil {
+		return errors.New("session is nil")
+	}
+	if sessionDir == "" {
+		sessionDir = config.GetSessionDir()
+	}
+	if _, err := config.EnsurePrivateDir(sessionDir); err != nil {
+		return err
+	}
+	if sess.Generation == "" {
+		sess.Generation = uuid.New().String()
+	}
+	raw, err := json.MarshalIndent(sess, "", "  ")
+	if err != nil {
+		return err
+	}
+	target := SessionFilePath(sessionDir)
+	tmp, err := os.CreateTemp(sessionDir, ".oauth.json.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = os.Chmod(target, 0o600)
+	return nil
+}
+
+// ClearSessionCache removes cached OAuth session files and invalidates any in-flight clients for sessionDir.
+func ClearSessionCache(sessionDir string) error {
+	if sessionDir == "" {
+		sessionDir = config.GetSessionDir()
+	}
+	bumpSessionClearGen(normalizedSessionDir(sessionDir))
+	if _, err := os.Stat(sessionDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return os.RemoveAll(sessionDir)
+}
+
+type googleCredentialsJSON struct {
+	Installed *googleClientBlock `json:"installed"`
+	Web       *googleClientBlock `json:"web"`
+}
+
+type googleClientBlock struct {
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
+	AuthURI      string `json:"auth_uri"`
+	TokenURI     string `json:"token_uri"`
+}
+
+// LoadOAuthCredentialsFromFile parses a Google Cloud OAuth 2.0 Desktop client JSON file.
+func LoadOAuthCredentialsFromFile(path string) (OAuthCredentials, error) {
+	expanded := config.ExpandPath(strings.TrimSpace(path))
+	if expanded == "" {
+		return OAuthCredentials{}, errors.New("credentials_file path is empty")
+	}
+	raw, err := os.ReadFile(expanded)
+	if err != nil {
+		return OAuthCredentials{}, fmt.Errorf("failed to read credentials file %s: %w", expanded, err)
+	}
+	var parsed googleCredentialsJSON
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return OAuthCredentials{}, fmt.Errorf("failed to parse Google OAuth credentials JSON %s: %w", expanded, err)
+	}
+	block := parsed.Installed
+	if block == nil {
+		block = parsed.Web
+	}
+	if block == nil || strings.TrimSpace(block.ClientID) == "" {
+		return OAuthCredentials{}, fmt.Errorf("credentials file %s does not contain an 'installed' Desktop OAuth client_id", expanded)
+	}
+	return OAuthCredentials{
+		ClientID:     strings.TrimSpace(block.ClientID),
+		ClientSecret: strings.TrimSpace(block.ClientSecret),
+		AuthURI:      strings.TrimSpace(block.AuthURI),
+		TokenURI:     strings.TrimSpace(block.TokenURI),
+	}.withDefaults(), nil
+}
+
+// Is1PasswordAvailable returns true if the 1Password CLI (`op`) is installed on PATH.
+func Is1PasswordAvailable() bool {
+	_, err := exec.LookPath("op")
+	return err == nil
+}
+
+// ReadSecretFrom1Password fetches an OAuth client secret on-demand via `op read <op://...>`.
+func ReadSecretFrom1Password(ctx context.Context, secretRef string) (string, error) {
+	ref := strings.TrimSpace(secretRef)
+	if !strings.HasPrefix(ref, "op://") {
+		return "", fmt.Errorf("%w: client_secret_ref must be a 1Password secret reference starting with 'op://'", models.ErrGDriveSync)
+	}
+	for _, r := range ref {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: client_secret_ref contains invalid control characters", models.ErrGDriveSync)
+		}
+	}
+	opBin, err := exec.LookPath("op")
+	if err != nil {
+		return "", fmt.Errorf("%w: 1Password CLI ('op') not found on PATH; install 1Password CLI, set credentials_file, or enter client secret interactively", models.ErrGDriveSync)
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, opBin, "read", "--no-newline", "--", ref)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
+			return "", fmt.Errorf("%w: timed out waiting for 1Password CLI ('op read') authorization", models.ErrGDriveSync)
+		}
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg == "" {
+			errMsg = err.Error()
+		}
+		return "", fmt.Errorf("%w: 1Password CLI failed to read %q: %s", models.ErrGDriveSync, ref, errMsg)
+	}
+	secret := strings.TrimRight(stdout.String(), "\r\n")
+	if secret == "" {
+		return "", fmt.Errorf("%w: 1Password secret at %q was empty", models.ErrGDriveSync, ref)
+	}
+	return secret, nil
+}

@@ -1,0 +1,31 @@
+# Go build artifacts
+/bin/
+/gdrive-sync
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local state, databases, sessions, and secrets
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.lock
+*.session
+*.session.json
+oauth.json
+credentials.json
+client_secret*.json
+token.json
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
