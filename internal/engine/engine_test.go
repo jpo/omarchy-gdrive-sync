@@ -458,7 +458,10 @@ func TestMissingAndReplacedLocalRootAndAccountGuards(t *testing.T) {
 	}
 
 	// 1. Missing local_dir must fail loudly and NEVER delete remote files.
-	if err := os.RemoveAll(localDir); err != nil {
+	// Move it aside (instead of RemoveAll) so its inode remains allocated and cannot be
+	// immediately reused by ext4 when we create a replacement directory in step 2.
+	movedAside := localDir + ".orig"
+	if err := os.Rename(localDir, movedAside); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.RunSync(context.Background(), SyncOptions{}); err == nil {
@@ -468,7 +471,7 @@ func TestMissingAndReplacedLocalRootAndAccountGuards(t *testing.T) {
 		t.Fatal("missing local_dir must never trigger remote deletions")
 	}
 
-	// 2. Recreated empty local_dir has a new inode -> must fail unless --rebind-root is passed.
+	// 2. Replaced empty local_dir has a new inode -> must fail unless --rebind-root is passed.
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
