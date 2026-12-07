@@ -17,6 +17,8 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race -count=1 ./...
+      - name: Test Omarchy plugin model
+        run: node --test plugin/Model.test.mjs
       - name: Build linux/amd64
         env:
           CGO_ENABLED: "0"

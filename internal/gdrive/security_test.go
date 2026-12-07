@@ -145,3 +145,46 @@ func TestReadSecretFrom1PasswordValidation(t *testing.T) {
 		t.Fatal("expected control character in op:// reference to be rejected")
 	}
 }
+
+func TestAdapterDownloadToFileStreamsDirectlyIntoFD(t *testing.T) {
+	payload := []byte("hello pinned descriptor")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/drive/v3/files/file-pinned" && r.URL.Query().Get("alt") == "media" {
+			_, _ = w.Write(payload)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	client := newClientFromSession(&PersistedSession{
+		ClientID:    "cid",
+		AccessToken: "tok",
+		Expiry:      time.Now().Add(time.Hour),
+	}, t.TempDir(), ClientOptions{
+		HTTPClient:         srv.Client(),
+		APIBaseURL:         srv.URL,
+		AllowTestEndpoints: true,
+	})
+	adapter := NewAdapter(client, 1)
+
+	f, err := os.CreateTemp(t.TempDir(), "staged-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	err = adapter.DownloadToFile(context.Background(), models.RemoteItem{
+		RelPath:  "pinned.txt",
+		ItemType: models.ItemTypeFile,
+		RemoteID: "file-pinned",
+		Size:     int64(len(payload)),
+	}, f, nil)
+	if err != nil {
+		t.Fatalf("DownloadToFile failed: %v", err)
+	}
+	got, err := os.ReadFile(f.Name())
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("unexpected DownloadToFile content: got=%q err=%v", string(got), err)
+	}
+}

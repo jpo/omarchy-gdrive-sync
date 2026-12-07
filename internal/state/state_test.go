@@ -171,4 +171,45 @@ func TestStoreRunsRetention(t *testing.T) {
 	if err != nil || last == nil || last.Uploaded != 104 {
 		t.Fatalf("unexpected last run: %+v err=%v", last, err)
 	}
+	runs, err := st.ListRecentRuns(5)
+	if err != nil || len(runs) != 5 || runs[0].Uploaded != 104 || runs[4].Uploaded != 100 {
+		t.Fatalf("unexpected recent runs: %+v err=%v", runs, err)
+	}
+}
+
+func TestStoreEventsAndRecentFiles(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.RecordEvents([]SyncEvent{
+		{OccurredAt: 100, Action: "uploaded", RelPath: "Docs/a.md"},
+		{OccurredAt: 200, Action: "downloaded", RelPath: "Docs/b.pdf"},
+		{OccurredAt: 150, Action: "conflict", RelPath: "Docs/c.txt", Detail: "Docs/c.conflict.txt"},
+	}); err != nil {
+		t.Fatalf("RecordEvents failed: %v", err)
+	}
+
+	events, err := st.ListRecentEvents(10)
+	if err != nil || len(events) != 3 {
+		t.Fatalf("expected 3 events, got %+v err=%v", events, err)
+	}
+	if events[0].RelPath != "Docs/b.pdf" || events[1].RelPath != "Docs/c.txt" || events[2].RelPath != "Docs/a.md" {
+		t.Fatalf("events not ordered newest-first: %+v", events)
+	}
+
+	_ = st.Upsert(SyncRecord{RelPath: "Docs", ItemType: models.ItemTypeFolder, LastSyncedAt: 300})
+	_ = st.Upsert(SyncRecord{RelPath: "Docs/a.md", ItemType: models.ItemTypeFile, LocalSize: i64Ptr(10), LastSyncedAt: 100})
+	_ = st.Upsert(SyncRecord{RelPath: "Docs/spec.gdoc.desktop", ItemType: models.ItemTypeWorkspaceLink, LocalSize: i64Ptr(120), LastSyncedAt: 250})
+
+	files, err := st.ListRecentFiles(10)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("expected 2 non-folder recent files, got %+v err=%v", files, err)
+	}
+	if files[0].RelPath != "Docs/spec.gdoc.desktop" || files[1].RelPath != "Docs/a.md" {
+		t.Fatalf("unexpected recent files order: %+v", files)
+	}
 }

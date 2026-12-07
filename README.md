@@ -1,8 +1,10 @@
-# gdrive-sync
+# omarchy-gdrive-sync
 
-Two-way **Google Drive** (My Drive) sync CLI and `systemd --user` background daemon for Linux, written in pure Go (single static binary, no CGO) and built with **Omarchy** in mind.
+Two-way **Google Drive** (My Drive) sync CLI (`gdrive-sync`), `systemd --user` background daemon, and native **Omarchy** shell bar plugin (`io.github.jpo.gdrive-sync`), written in pure Go (single static binary, no CGO).
 
-> **Status: Public Beta (`v0.1.0`)** — Always preview your first sync with `gdrive-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
+![Omarchy Google Drive bar panel](preview.png)
+
+> **Status: Public Beta (`v0.2.0`)** — Always preview your first sync with `gdrive-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
 
 ## Features
 
@@ -75,6 +77,9 @@ gdrive-sync sync
 
 # 6. Install and start the systemd user daemon
 gdrive-sync service install --enable
+
+# 7. Install and enable the Omarchy shell bar widget
+gdrive-sync plugin install --enable
 ```
 
 ## Configuration
@@ -131,22 +136,77 @@ You can also place a `.gdriveignore` file in your `local_dir` (one glob pattern 
 | `gdrive-sync du [PATH]` | Show Drive storage quota and direct item sizes |
 | `gdrive-sync sync [--dry-run] [--full] [--rebind-root]` | Run a two-way sync pass (`--full` forces full Drive scan & checksum verification) |
 | `gdrive-sync daemon` | Run continuous local watcher + Changes API polling loop |
-| `gdrive-sync status` | Show config, OAuth session, tracked items, last sync, and service state |
-| `gdrive-sync service install\|uninstall\|start\|stop\|restart\|status\|logs` | Manage the `systemd --user` service |
+| `gdrive-sync status [--json]` | Show config, OAuth session, tracked items, last sync, live daemon state, and service state |
+| `gdrive-sync activity [--json] [-n N]` | Show recent file sync events and recently synced files |
+| `gdrive-sync service install\|uninstall\|start\|stop\|restart\|sync-now\|status\|logs [--json]` | Manage the `systemd --user` service, trigger an immediate sync, or view logs |
+| `gdrive-sync plugin install [--enable] [--force] \| uninstall` | Install or remove the bundled Omarchy bar plugin (`io.github.jpo.gdrive-sync`) |
 | `gdrive-sync version` | Print `gdrive-sync` version |
+
+## Omarchy Bar Plugin
+
+This repository is also a directly installable Omarchy shell plugin ([`manifest.json`](manifest.json) + [`plugin/`](plugin/)) with plugin ID **`io.github.jpo.gdrive-sync`**. It provides:
+
+- **Live bar indicator**: Up to date, actively syncing, paused, or urgent alert on OAuth expiration / sync error.
+- **Reactive updates**: Watches `~/.local/state/gdrive-sync/status.json` via `FileView` so status updates immediately when the daemon or CLI syncs without polling.
+- **Keyboard-driven panel**: Pause/resume daemon toggle (`p`), *Sync now* (`s`), *Open folder* (`o`), *Tail logs* (`l`), *Refresh* (`r`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
+
+### Dependencies
+
+- **Required**: Omarchy 4.5 / 4.6+ shell (`omarchy-shell`) and the `gdrive-sync` CLI binary in your `PATH` (or `~/.local/bin/gdrive-sync`). Installing the bar plugin via `omarchy plugin add` only installs the QML widget — install the `gdrive-sync` binary using [Installation](#installation) above and complete `gdrive-sync init` + `gdrive-sync login`.
+- **Optional**: [`1password-cli`](https://developer.1password.com/docs/cli/) (`op`) for fetching your Google OAuth client secret via `client_secret_ref = "op://..."` during `login`/`reauth`, and `libnotify` (`notify-send`) for desktop notifications.
+
+### Installing the Plugin
+
+Install the plugin either from the bundled CLI binary (recommended for AUR / GitHub Release installs):
+
+```bash
+gdrive-sync plugin install --enable
+```
+
+Or directly via Omarchy's native git plugin manager (after installing the `gdrive-sync` CLI binary):
+
+```bash
+omarchy plugin add https://github.com/jpo/omarchy-gdrive-sync.git --enable
+```
+
+## Uninstall
+
+To remove the Omarchy bar plugin, background service, and CLI binary:
+
+```bash
+# 1. Remove the Omarchy bar plugin (use whichever matches how you installed it)
+omarchy plugin remove io.github.jpo.gdrive-sync
+# or:
+gdrive-sync plugin uninstall
+
+# 2. Stop and uninstall the systemd --user daemon
+gdrive-sync service uninstall
+
+# 3. Remove the binary (if installed to ~/.local/bin)
+rm -f ~/.local/bin/gdrive-sync
+```
+
+To also remove your configuration, cached OAuth session, and SQLite sync state (your synced files in `~/GoogleDrive` are untouched):
+
+```bash
+rm -rf ~/.config/gdrive-sync ~/.local/state/gdrive-sync
+```
 
 ## Security Notes
 
-- **Tokens at rest**: OAuth tokens are persisted atomically to `~/.local/state/gdrive-sync/session/oauth.json` (`0600` file inside a `0700` directory) alongside `state.db` (`0600`) and `config.toml` (`0600` inside `0700`).
+- **Tokens at rest**: OAuth tokens are persisted atomically to `~/.local/state/gdrive-sync/session/oauth.json` (`0600` file inside a `0700` directory) alongside `state.db` (`0600`), `status.json` (`0600`), and `config.toml` (`0600` inside `0700`). While protected from other OS users, any process running under your own Linux user account can read cached tokens until you run `gdrive-sync logout`.
 - **No plaintext secrets in config**: `config.toml` explicitly rejects `client_secret`, `refresh_token`, `access_token`, and `password` keys.
-- **Filesystem & network hardening**: Remote filenames are validated against path traversal (`/` and control characters), local operations enforce symlink/root confinement via `os.OpenRoot` and `O_NOFOLLOW`, `max_file_size_mb` is enforced on download streams via `io.LimitReader`, `.desktop` links restrict URLs to HTTPS Google domains, and all API/OAuth/redirect requests enforce HTTPS to trusted Google domains while stripping `Authorization` headers across hosts.
+- **Filesystem & network hardening**: Remote filenames are validated against path traversal (`/` and control characters); download staging, conflict moves, publication, and upload snapshots stay rooted at verified directory file descriptors (`openat`/`O_NOFOLLOW`/`renameat2(RENAME_NOREPLACE)` and `os.OpenRoot`); `max_file_size_mb` is enforced on download streams via `io.LimitReader`; `.desktop` links restrict URLs to HTTPS Google domains; and all API/OAuth/redirect requests enforce HTTPS to trusted Google domains while stripping `Authorization` headers across hosts.
+- **Omarchy shell plugin hardening**: All dynamic text renders via `Text.PlainText` (or sanitized before shared tooltip sinks), recent file paths are derived strictly from `local_dir` + validated `rel_path` (rejecting path traversal and ignoring raw `local_path`), and terminal launcher commands quote binary paths safely.
 
 ## Development
 
 ```bash
 go test -race -count=1 ./...
+node --test plugin/Model.test.mjs
 go vet ./...
-CGO_ENABLED=0 make build
+omarchy plugin validate .
+make build
 ```
 
 ## License

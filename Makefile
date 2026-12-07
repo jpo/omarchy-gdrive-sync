@@ -1,16 +1,34 @@
-.PHONY: build install test vet tidy clean
+.PHONY: build install install-plugin validate-plugin test test-plugin vet tidy clean
 
 BINARY := gdrive-sync
 INSTALL_DIR ?= $(HOME)/.local/bin
+PLUGIN_ID := io.github.jpo.gdrive-sync
+PLUGIN_DIR ?= $(HOME)/.config/omarchy/plugins/$(PLUGIN_ID)
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo 0.2.0)
+LDFLAGS := -s -w -X github.com/jpo/omarchy-gdrive-sync/internal/cli.Version=$(VERSION)
 
 build:
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/$(BINARY) ./cmd/gdrive-sync
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/$(BINARY) ./cmd/gdrive-sync
 
 install: build
 	install -Dm755 bin/$(BINARY) $(INSTALL_DIR)/$(BINARY)
 
+install-plugin:
+	mkdir -p $(PLUGIN_DIR)/plugin/i18n
+	install -Dm644 manifest.json $(PLUGIN_DIR)/manifest.json
+	install -Dm644 plugin/Panel.qml $(PLUGIN_DIR)/plugin/Panel.qml
+	install -Dm644 plugin/Service.qml $(PLUGIN_DIR)/plugin/Service.qml
+	install -Dm644 plugin/Model.js $(PLUGIN_DIR)/plugin/Model.js
+	install -Dm644 plugin/i18n/en.json $(PLUGIN_DIR)/plugin/i18n/en.json
+
+validate-plugin:
+	omarchy plugin validate .
+
 test:
 	go test -race -count=1 ./...
+
+test-plugin:
+	node --test plugin/Model.test.mjs
 
 vet:
 	go vet ./...

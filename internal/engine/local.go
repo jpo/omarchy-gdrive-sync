@@ -628,6 +628,7 @@ func excludeInternalAppDirs(pathFilter *ignore.PathFilter, localDir, stateDBPath
 				pathFilter.AddExcludedPrefix("state.db-wal")
 				pathFilter.AddExcludedPrefix("state.db-shm")
 				pathFilter.AddExcludedPrefix("sync.lock")
+				pathFilter.AddExcludedPrefix("status.json")
 				pathFilter.AddExcludedPrefix("config.toml")
 				continue
 			}

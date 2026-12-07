@@ -1,0 +1,44 @@
+# Maintainer: jpo <https://github.com/jpo>
+pkgname=omarchy-gdrive-sync
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Two-way Google Drive sync CLI, systemd user daemon, and Omarchy shell bar plugin"
+arch=('x86_64' 'aarch64')
+url="https://github.com/jpo/omarchy-gdrive-sync"
+license=('MIT')
+depends=('glibc')
+makedepends=('go')
+optdepends=(
+  '1password-cli: fetch Google OAuth client_secret via op:// secret reference during login/reauth'
+  'libnotify: desktop notifications for conflicts, errors, and OAuth re-authentication'
+)
+install="${pkgname}.install"
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  export CGO_ENABLED=0
+  go build \
+    -trimpath \
+    -buildmode=pie \
+    -mod=readonly \
+    -modcacherw \
+    -ldflags="-s -w -X github.com/jpo/omarchy-gdrive-sync/internal/cli.Version=${pkgver}" \
+    -o gdrive-sync \
+    ./cmd/gdrive-sync
+}
+
+check() {
+  cd "${pkgname}-${pkgver}"
+  go test ./...
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  install -Dm755 gdrive-sync "${pkgdir}/usr/bin/gdrive-sync"
+  sed 's|^ExecStart=.*|ExecStart=/usr/bin/gdrive-sync daemon|' \
+    packaging/systemd/gdrive-sync.service \
+    | install -Dm644 /dev/stdin "${pkgdir}/usr/lib/systemd/user/gdrive-sync.service"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

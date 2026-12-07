@@ -25,6 +25,7 @@ import (
 	"github.com/jpo/omarchy-gdrive-sync/internal/models"
 	"github.com/jpo/omarchy-gdrive-sync/internal/notify"
 	"github.com/jpo/omarchy-gdrive-sync/internal/state"
+	"github.com/jpo/omarchy-gdrive-sync/internal/statusfile"
 )
 
 // RemoteFactory constructs a RemoteDriveBackend for a sync cycle.
@@ -34,6 +35,7 @@ type RemoteFactory func(ctx context.Context, cfg config.SyncConfig) (engine.Remo
 type Options struct {
 	StateDBPath   string
 	LockPath      string
+	StatusPath    string
 	RemoteFactory RemoteFactory
 	Notifier      *notify.Notifier
 }
@@ -48,6 +50,7 @@ type SyncDaemon struct {
 	Config        config.SyncConfig
 	StateDBPath   string
 	LockPath      string
+	StatusPath    string
 	RemoteFactory RemoteFactory
 	Notifier      *notify.Notifier
 
@@ -73,6 +76,14 @@ func New(cfg config.SyncConfig, opts Options) *SyncDaemon {
 	if lockPath == "" {
 		lockPath = config.GetLockPath()
 	}
+	statusPath := opts.StatusPath
+	if statusPath == "" {
+		if opts.StateDBPath != "" {
+			statusPath = filepath.Join(filepath.Dir(opts.StateDBPath), "status.json")
+		} else {
+			statusPath = config.GetStatusPath()
+		}
+	}
 	rf := opts.RemoteFactory
 	if rf == nil {
 		rf = func(ctx context.Context, c config.SyncConfig) (engine.RemoteDriveBackend, error) {
@@ -87,6 +98,7 @@ func New(cfg config.SyncConfig, opts Options) *SyncDaemon {
 		Config:        cfg,
 		StateDBPath:   stateDB,
 		LockPath:      lockPath,
+		StatusPath:    statusPath,
 		RemoteFactory: rf,
 		Notifier:      n,
 		stopCh:        make(chan struct{}),
@@ -209,6 +221,53 @@ func transientNetworkBackoff(attempt int, pollInterval time.Duration) time.Durat
 	return backoff
 }
 
+func (d *SyncDaemon) writeStatus(store *state.Store, st, phase, progress, lastErr string) {
+	if d.StatusPath == "" {
+		return
+	}
+	acctEmail := d.Config.AccountEmail
+	if acctEmail == "" && store != nil {
+		if email, ok, err := store.GetMeta("sync_account_email"); err == nil && ok {
+			acctEmail = email
+		}
+	}
+	ls := statusfile.LiveStatus{
+		UpdatedAt:    nowFloat(),
+		State:        st,
+		Phase:        phase,
+		Progress:     progress,
+		PID:          os.Getpid(),
+		AccountEmail: acctEmail,
+		LocalDir:     d.Config.LocalDir,
+		LastError:    lastErr,
+	}
+	if store != nil {
+		files, folders, err := store.CountItems()
+		if err == nil {
+			ls.TrackedFiles = files
+			ls.TrackedFolders = folders
+		}
+		if lastRun, err := store.GetLastRun(); err == nil {
+			ls.LastRun = lastRun
+		}
+	}
+	_ = statusfile.Write(d.StatusPath, ls)
+}
+
+func (d *SyncDaemon) writeStoppedStatus() {
+	if d.StatusPath == "" {
+		return
+	}
+	var store *state.Store
+	if _, err := os.Stat(d.StateDBPath); err == nil {
+		if st, err := state.Open(d.StateDBPath); err == nil {
+			store = st
+			defer st.Close()
+		}
+	}
+	d.writeStatus(store, "stopped", "", "", "")
+}
+
 // RunOnce executes a single sync cycle and returns (succeeded, recommendedBackoff).
 func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	startedAt := nowFloat()
@@ -232,6 +291,50 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	}
 	defer store.Close()
 
+	d.writeStatus(store, "syncing", "connecting", "Connecting to Google Drive…", "")
+
+	var (
+		progMu       sync.Mutex
+		lastWrite    time.Time
+		currentPhase = "connecting"
+	)
+	updateProgress := func(phase, msg string, force bool) {
+		progMu.Lock()
+		now := time.Now()
+		if phase != "" {
+			currentPhase = phase
+		}
+		if !force && now.Sub(lastWrite) < 500*time.Millisecond {
+			progMu.Unlock()
+			return
+		}
+		lastWrite = now
+		ph := currentPhase
+		progMu.Unlock()
+		d.writeStatus(store, "syncing", ph, msg, "")
+	}
+
+	prog := &engine.SyncProgress{
+		OnPhase: func(phase string) {
+			switch phase {
+			case "scan_local":
+				updateProgress(phase, "Scanning local folder…", true)
+			case "scan_remote":
+				updateProgress(phase, "Checking Google Drive…", true)
+			case "plan":
+				updateProgress(phase, "Planning sync…", true)
+			default:
+				updateProgress(phase, "", true)
+			}
+		},
+		OnScanRemote: func(foldersScanned, itemsFound int, _ string) {
+			updateProgress("scan_remote", fmt.Sprintf("Scanning Drive (%d folders, %d items)…", foldersScanned, itemsFound), false)
+		},
+		OnActionStart: func(idx, total int, action models.SyncAction) {
+			updateProgress("transfer", fmt.Sprintf("Syncing %d/%d: %s", idx, total, filepath.Base(action.RelPath)), false)
+		},
+	}
+
 	engineRan := false
 	remote, err := d.RemoteFactory(ctx, d.Config)
 	if err == nil {
@@ -243,6 +346,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 		result, err = eng.RunSync(ctx, engine.SyncOptions{
 			DryRun:   false,
 			FullScan: needFull,
+			Progress: prog,
 		})
 		if err == nil {
 			d.resetNetworkErrors()
@@ -254,6 +358,11 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 				"conflicts", len(result.Conflicts),
 				"errors", len(result.Errors),
 			)
+			if len(result.Errors) > 0 {
+				d.writeStatus(store, "error", "", "", fmt.Sprintf("%d item(s) failed to sync", len(result.Errors)))
+			} else {
+				d.writeStatus(store, "idle", "", "", "")
+			}
 			if len(result.Conflicts) > 0 && d.Config.NotifyOnConflict {
 				limit := len(result.Conflicts)
 				if limit > 3 {
@@ -295,6 +404,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 				Message:    err.Error(),
 			})
 		}
+		d.writeStatus(store, "auth_required", "", "", err.Error())
 		if d.Config.NotifyOnAuthRequired {
 			d.Notifier.Send(
 				"Google Drive Sync: Re-authentication Required",
@@ -322,6 +432,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 				Message:    err.Error(),
 			})
 		}
+		d.writeStatus(store, "error", "", "", err.Error())
 		if d.Config.NotifyOnError {
 			d.Notifier.Send(
 				"Google Drive Sync: Storage Quota Exceeded",
@@ -349,6 +460,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 				Message:    err.Error(),
 			})
 		}
+		d.writeStatus(store, "error", "", "", err.Error())
 		backoff := pollInterval * 2
 		if backoff < 300*time.Second {
 			backoff = 300 * time.Second
@@ -358,6 +470,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		slog.Info("sync cycle canceled", "err", err)
+		d.writeStatus(store, "stopped", "", "", "")
 		return false, pollInterval
 	}
 
@@ -373,6 +486,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 				Message:    err.Error(),
 			})
 		}
+		d.writeStatus(store, "error", "", "", err.Error())
 		if attempts < transientNetworkNotifyThreshold {
 			slog.Warn("transient network error during sync; will retry",
 				"attempt", attempts,
@@ -404,6 +518,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 			Message:    err.Error(),
 		})
 	}
+	d.writeStatus(store, "error", "", "", err.Error())
 	if d.Config.NotifyOnError {
 		d.Notifier.Send(
 			"Google Drive Sync Error",
@@ -599,6 +714,7 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 		d.mu.Lock()
 		d.cancelActive = nil
 		d.mu.Unlock()
+		d.writeStoppedStatus()
 	}()
 
 	select {

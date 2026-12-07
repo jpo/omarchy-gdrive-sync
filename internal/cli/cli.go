@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,11 +24,14 @@ import (
 	"github.com/jpo/omarchy-gdrive-sync/internal/engine"
 	"github.com/jpo/omarchy-gdrive-sync/internal/gdrive"
 	"github.com/jpo/omarchy-gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/omarchyplugin"
 	"github.com/jpo/omarchy-gdrive-sync/internal/state"
+	"github.com/jpo/omarchy-gdrive-sync/internal/statusfile"
 	"github.com/jpo/omarchy-gdrive-sync/internal/systemd"
 )
 
-const Version = "0.1.0"
+// Version is set at build time via -ldflags "-X github.com/jpo/omarchy-gdrive-sync/internal/cli.Version=...".
+var Version = "0.2.0"
 
 // ExitError carries a specific process exit code.
 type ExitError struct {
@@ -153,7 +158,9 @@ func NewRootCmd() *cobra.Command {
 		newSyncCmd(),
 		newDaemonCmd(),
 		newStatusCmd(),
+		newActivityCmd(),
 		newServiceCmd(),
+		newPluginCmd(),
 	)
 
 	return root
@@ -758,6 +765,32 @@ func newSyncCmd() *cobra.Command {
 			}
 
 			eng := engine.New(cfg, store, adapter)
+			statusPath := config.GetStatusPath()
+			writeManualStatus := func(st, phase, progressText, lastErr string) {
+				if dryRun {
+					return
+				}
+				files, folders, _ := store.CountItems()
+				lastRun, _ := store.GetLastRun()
+				acctEmail := cfg.AccountEmail
+				if acctEmail == "" {
+					if email, ok, err := store.GetMeta("sync_account_email"); err == nil && ok {
+						acctEmail = email
+					}
+				}
+				_ = statusfile.Write(statusPath, statusfile.LiveStatus{
+					State:          st,
+					Phase:          phase,
+					Progress:       progressText,
+					AccountEmail:   acctEmail,
+					LocalDir:       cfg.LocalDir,
+					TrackedFiles:   files,
+					TrackedFolders: folders,
+					LastError:      lastErr,
+					LastRun:        lastRun,
+				})
+			}
+			writeManualStatus("syncing", "scan_local", "Manual sync running…", "")
 			result, err := eng.RunSync(cmd.Context(), engine.SyncOptions{
 				DryRun:     dryRun,
 				FullScan:   fullScan,
@@ -766,7 +799,19 @@ func newSyncCmd() *cobra.Command {
 			})
 			clearLine()
 			if err != nil {
+				if errors.Is(err, models.ErrAuthRequired) {
+					writeManualStatus("auth_required", "", "", err.Error())
+				} else {
+					writeManualStatus("error", "", "", err.Error())
+				}
 				return err
+			}
+			if !dryRun {
+				if len(result.Errors) > 0 {
+					writeManualStatus("error", "", "", fmt.Sprintf("%d item(s) failed to sync", len(result.Errors)))
+				} else {
+					writeManualStatus("idle", "", "", "")
+				}
 			}
 
 			if dryRun {
@@ -845,100 +890,352 @@ func newDaemonCmd() *cobra.Command {
 	return cmd
 }
 
+// SyncedFileSummary describes a recently synced tracked file for CLI/UI consumers.
+type SyncedFileSummary struct {
+	RelPath      string  `json:"rel_path"`
+	Name         string  `json:"name"`
+	Folder       string  `json:"folder,omitempty"`
+	LocalPath    string  `json:"local_path,omitempty"`
+	Size         int64   `json:"size"`
+	ModifiedAt   float64 `json:"modified_at"`
+	LastSyncedAt float64 `json:"last_synced_at"`
+}
+
+// StatusReport is the structured payload emitted by `gdrive-sync status --json`.
+type StatusReport struct {
+	Configured          bool                   `json:"configured"`
+	ConfigPath          string                 `json:"config_path"`
+	ConfigError         string                 `json:"config_error,omitempty"`
+	AccountEmail        string                 `json:"account_email,omitempty"`
+	LocalDir            string                 `json:"local_dir,omitempty"`
+	IncludeFolders      []string               `json:"include_folders,omitempty"`
+	ConflictPolicy      string                 `json:"conflict_policy,omitempty"`
+	DeletePolicy        string                 `json:"delete_policy,omitempty"`
+	WorkspaceFiles      string                 `json:"workspace_files,omitempty"`
+	PollIntervalSec     int                    `json:"poll_interval_seconds,omitempty"`
+	DebounceSec         int                    `json:"debounce_seconds,omitempty"`
+	CredentialsFile     string                 `json:"credentials_file,omitempty"`
+	ClientID            string                 `json:"client_id,omitempty"`
+	ClientSecretRef     string                 `json:"client_secret_ref,omitempty"`
+	OnePasswordReady    bool                   `json:"onepassword_ready"`
+	SessionPresent      bool                   `json:"session_present"`
+	SessionEmail        string                 `json:"session_email,omitempty"`
+	ServiceState        string                 `json:"service_state"`
+	ChangesCursorActive bool                   `json:"changes_cursor_active"`
+	AuthLastLoginAt     *float64               `json:"auth_last_login_at,omitempty"`
+	AuthAgeDays         *int                   `json:"auth_age_days,omitempty"`
+	TrackedFiles        int                    `json:"tracked_files"`
+	TrackedFolders      int                    `json:"tracked_folders"`
+	StatusFilePath      string                 `json:"status_file_path"`
+	Live                *statusfile.LiveStatus `json:"live,omitempty"`
+	LastRun             *state.SyncRunInfo     `json:"last_run,omitempty"`
+	RecentRuns          []state.SyncRunInfo    `json:"recent_runs"`
+	RecentEvents        []state.SyncEvent      `json:"recent_events"`
+	RecentFiles         []SyncedFileSummary    `json:"recent_files"`
+}
+
+// ActivityReport is the structured payload emitted by `gdrive-sync activity --json`.
+type ActivityReport struct {
+	LocalDir     string              `json:"local_dir,omitempty"`
+	RecentEvents []state.SyncEvent   `json:"recent_events"`
+	RecentFiles  []SyncedFileSummary `json:"recent_files"`
+	RecentRuns   []state.SyncRunInfo `json:"recent_runs"`
+}
+
+func summarizeSyncedFiles(records []state.SyncRecord, localDir string) []SyncedFileSummary {
+	out := make([]SyncedFileSummary, 0, len(records))
+	for _, rec := range records {
+		rel := strings.TrimPrefix(rec.RelPath, "/")
+		dir := path.Dir(rel)
+		if dir == "." {
+			dir = ""
+		}
+		var size int64
+		if rec.LocalSize != nil {
+			size = *rec.LocalSize
+		} else if rec.RemoteSize != nil {
+			size = *rec.RemoteSize
+		}
+		modified := rec.LastSyncedAt
+		if rec.LocalMtime != nil && *rec.LocalMtime > 0 {
+			modified = *rec.LocalMtime
+		} else if rec.RemoteMtime != nil && *rec.RemoteMtime > 0 {
+			modified = *rec.RemoteMtime
+		}
+		localPath := ""
+		if localDir != "" && rel != "" {
+			localPath = filepath.Join(localDir, filepath.FromSlash(rel))
+		}
+		out = append(out, SyncedFileSummary{
+			RelPath:      rel,
+			Name:         path.Base(rel),
+			Folder:       dir,
+			LocalPath:    localPath,
+			Size:         size,
+			ModifiedAt:   modified,
+			LastSyncedAt: rec.LastSyncedAt,
+		})
+	}
+	return out
+}
+
+func buildStatusReport(configPath string, limit int) StatusReport {
+	cfgPath := configPath
+	if cfgPath == "" {
+		cfgPath = config.GetConfigPath()
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	report := StatusReport{
+		ConfigPath:     cfgPath,
+		ServiceState:   systemd.GetServiceState(),
+		StatusFilePath: config.GetStatusPath(),
+		RecentRuns:     []state.SyncRunInfo{},
+		RecentEvents:   []state.SyncEvent{},
+		RecentFiles:    []SyncedFileSummary{},
+	}
+
+	if _, err := os.Stat(cfgPath); err == nil {
+		if cfg, err := config.Load(cfgPath); err == nil {
+			report.Configured = true
+			report.AccountEmail = cfg.AccountEmail
+			report.LocalDir = cfg.LocalDir
+			report.IncludeFolders = cfg.IncludeFolders
+			report.ConflictPolicy = string(cfg.ConflictPolicy)
+			report.DeletePolicy = string(cfg.DeletePolicy)
+			report.WorkspaceFiles = string(cfg.WorkspaceFiles)
+			report.PollIntervalSec = cfg.PollIntervalSeconds
+			report.DebounceSec = cfg.DebounceSeconds
+			report.CredentialsFile = cfg.CredentialsFile
+			report.ClientID = cfg.ClientID
+			report.ClientSecretRef = cfg.ClientSecretRef
+			if cfg.ClientSecretRef != "" {
+				report.OnePasswordReady = gdrive.Is1PasswordAvailable()
+			}
+		} else {
+			report.ConfigError = err.Error()
+		}
+	}
+
+	if sess, err := gdrive.LoadSession(""); err == nil {
+		report.SessionPresent = true
+		report.SessionEmail = sess.AccountEmail
+		if report.AccountEmail == "" && sess.AccountEmail != "" {
+			report.AccountEmail = sess.AccountEmail
+		}
+	}
+
+	if live, err := statusfile.Read(report.StatusFilePath); err == nil && live != nil {
+		report.Live = statusfile.Normalize(live)
+	}
+
+	dbPath := config.GetStateDBPath()
+	if _, err := os.Stat(dbPath); err == nil {
+		if store, err := state.Open(dbPath); err == nil {
+			files, folders, _ := store.CountItems()
+			lastRun, _ := store.GetLastRun()
+			lastAuth, _ := store.GetLastAuthTime()
+			changeTok, hasTok, _ := store.GetMeta("change_page_token")
+			if report.AccountEmail == "" {
+				if email, ok, _ := store.GetMeta("sync_account_email"); ok && email != "" {
+					report.AccountEmail = email
+				}
+			}
+			runs, _ := store.ListRecentRuns(10)
+			events, _ := store.ListRecentEvents(limit)
+			recentFiles, _ := store.ListRecentFiles(limit)
+			_ = store.Close()
+
+			report.ChangesCursorActive = hasTok && changeTok != ""
+			report.TrackedFiles = files
+			report.TrackedFolders = folders
+			report.LastRun = lastRun
+			if runs != nil {
+				report.RecentRuns = runs
+			}
+			if events != nil {
+				report.RecentEvents = events
+			}
+			report.RecentFiles = summarizeSyncedFiles(recentFiles, report.LocalDir)
+
+			if lastAuth != nil {
+				report.AuthLastLoginAt = lastAuth
+				ageDays := int((float64(time.Now().Unix()) - *lastAuth) / 86400)
+				if ageDays < 0 {
+					ageDays = 0
+				}
+				report.AuthAgeDays = &ageDays
+			}
+		}
+	}
+
+	return report
+}
+
+func writeJSON(out io.Writer, v any) error {
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
 func newStatusCmd() *cobra.Command {
-	var configPath string
+	var (
+		configPath string
+		asJSON     bool
+		limit      int
+	)
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show configuration, OAuth session state, baseline stats, last sync, and service state.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfgPath := configPath
-			if cfgPath == "" {
-				cfgPath = config.GetConfigPath()
-			}
 			out := cmd.OutOrStdout()
+			report := buildStatusReport(configPath, limit)
+			if asJSON {
+				return writeJSON(out, report)
+			}
+
 			fmt.Fprintln(out, "gdrive-sync Status")
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintf(tw, "Config path\t%s\n", cfgPath)
+			fmt.Fprintf(tw, "Config path\t%s\n", report.ConfigPath)
 
-			if _, err := os.Stat(cfgPath); err == nil {
-				if cfg, err := config.Load(cfgPath); err == nil {
-					acct := cfg.AccountEmail
-					if acct == "" {
-						acct = "(auto from OAuth)"
-					}
-					fmt.Fprintf(tw, "Account email\t%s\n", sanitizeTerminal(acct))
-					fmt.Fprintf(tw, "Local directory\t%s\n", cfg.LocalDir)
-					inc := "(all My Drive)"
-					if len(cfg.IncludeFolders) > 0 {
-						inc = strings.Join(cfg.IncludeFolders, ", ")
-					}
-					fmt.Fprintf(tw, "Include folders\t%s\n", inc)
-					fmt.Fprintf(tw, "Policies\tconflict=%s, delete=%s, workspace=%s\n", cfg.ConflictPolicy, cfg.DeletePolicy, cfg.WorkspaceFiles)
-					fmt.Fprintf(tw, "Intervals\tpoll=%ds, debounce=%ds\n", cfg.PollIntervalSeconds, cfg.DebounceSeconds)
-					if cfg.CredentialsFile != "" {
-						fmt.Fprintf(tw, "OAuth credentials\t%s\n", cfg.CredentialsFile)
-					} else if cfg.ClientSecretRef != "" {
-						opState := "op CLI not found"
-						if gdrive.Is1PasswordAvailable() {
-							opState = "op CLI ready"
-						}
-						fmt.Fprintf(tw, "1Password secret\t%s (%s)\n", cfg.ClientSecretRef, opState)
-					} else if cfg.ClientID != "" {
-						fmt.Fprintf(tw, "OAuth credentials\tclient_id set (prompt secret on login)\n")
-					} else {
-						fmt.Fprintf(tw, "OAuth credentials\tnot configured\n")
-					}
-				} else {
-					fmt.Fprintf(tw, "Config status\tinvalid (%v)\n", err)
+			if report.Configured {
+				acct := report.AccountEmail
+				if acct == "" {
+					acct = "(auto from OAuth)"
 				}
+				fmt.Fprintf(tw, "Account email\t%s\n", sanitizeTerminal(acct))
+				fmt.Fprintf(tw, "Local directory\t%s\n", report.LocalDir)
+				inc := "(all My Drive)"
+				if len(report.IncludeFolders) > 0 {
+					inc = strings.Join(report.IncludeFolders, ", ")
+				}
+				fmt.Fprintf(tw, "Include folders\t%s\n", inc)
+				fmt.Fprintf(tw, "Policies\tconflict=%s, delete=%s, workspace=%s\n", report.ConflictPolicy, report.DeletePolicy, report.WorkspaceFiles)
+				fmt.Fprintf(tw, "Intervals\tpoll=%ds, debounce=%ds\n", report.PollIntervalSec, report.DebounceSec)
+				if report.CredentialsFile != "" {
+					fmt.Fprintf(tw, "OAuth credentials\t%s\n", report.CredentialsFile)
+				} else if report.ClientSecretRef != "" {
+					opState := "op CLI not found"
+					if report.OnePasswordReady {
+						opState = "op CLI ready"
+					}
+					fmt.Fprintf(tw, "1Password secret\t%s (%s)\n", report.ClientSecretRef, opState)
+				} else if report.ClientID != "" {
+					fmt.Fprintf(tw, "OAuth credentials\tclient_id set (prompt secret on login)\n")
+				} else {
+					fmt.Fprintf(tw, "OAuth credentials\tnot configured\n")
+				}
+			} else if report.ConfigError != "" {
+				fmt.Fprintf(tw, "Config status\tinvalid (%s)\n", sanitizeTerminal(report.ConfigError))
 			} else {
 				fmt.Fprintf(tw, "Config status\tnot initialized (run 'gdrive-sync init')\n")
 			}
 
 			sessState := "none"
-			if sess, err := gdrive.LoadSession(""); err == nil {
-				if sess.AccountEmail != "" {
-					sessState = fmt.Sprintf("present (%s)", sanitizeTerminal(sess.AccountEmail))
+			if report.SessionPresent {
+				if report.SessionEmail != "" {
+					sessState = fmt.Sprintf("present (%s)", sanitizeTerminal(report.SessionEmail))
 				} else {
 					sessState = "present"
 				}
 			}
 			fmt.Fprintf(tw, "Cached OAuth session\t%s\n", sessState)
-			fmt.Fprintf(tw, "systemd user service\t%s\n", systemd.GetServiceState())
-
-			dbPath := config.GetStateDBPath()
-			if _, err := os.Stat(dbPath); err == nil {
-				if store, err := state.Open(dbPath); err == nil {
-					files, folders, _ := store.CountItems()
-					lastRun, _ := store.GetLastRun()
-					lastAuth, _ := store.GetLastAuthTime()
-					changeTok, hasTok, _ := store.GetMeta("change_page_token")
-					_ = store.Close()
-
-					if lastAuth != nil {
-						fmt.Fprintf(tw, "Last auth login\t%s\n", formatTS(*lastAuth))
-					}
-					if hasTok && changeTok != "" {
-						fmt.Fprintf(tw, "Changes API cursor\tactive\n")
-					}
-					fmt.Fprintf(tw, "Tracked items\t%d files, %d folders\n", files, folders)
-					if lastRun != nil {
-						fmt.Fprintf(tw, "Last sync\t%s at %s (up=%d, down=%d, conflicts=%d, errors=%d)\n",
-							lastRun.Status, formatTS(lastRun.FinishedAt),
-							lastRun.Uploaded, lastRun.Downloaded, lastRun.Conflicts, lastRun.Errors)
-						if lastRun.Message != "" {
-							fmt.Fprintf(tw, "Last message\t%s\n", sanitizeTerminal(lastRun.Message))
-						}
-					}
+			fmt.Fprintf(tw, "systemd user service\t%s\n", report.ServiceState)
+			if report.Live != nil && report.Live.State == "syncing" {
+				liveText := "syncing"
+				if report.Live.Progress != "" {
+					liveText += " — " + sanitizeTerminal(report.Live.Progress)
 				}
+				fmt.Fprintf(tw, "Live state\t%s\n", liveText)
+			}
+
+			if report.AuthLastLoginAt != nil {
+				fmt.Fprintf(tw, "Last auth login\t%s\n", formatTS(*report.AuthLastLoginAt))
+			}
+			if report.ChangesCursorActive {
+				fmt.Fprintf(tw, "Changes API cursor\tactive\n")
+			}
+			if report.TrackedFiles > 0 || report.TrackedFolders > 0 || report.LastRun != nil {
+				fmt.Fprintf(tw, "Tracked items\t%d files, %d folders\n", report.TrackedFiles, report.TrackedFolders)
 			} else {
 				fmt.Fprintf(tw, "Tracked items\t0 (never synced)\n")
+			}
+			if report.LastRun != nil {
+				fmt.Fprintf(tw, "Last sync\t%s at %s (up=%d, down=%d, conflicts=%d, errors=%d)\n",
+					report.LastRun.Status, formatTS(report.LastRun.FinishedAt),
+					report.LastRun.Uploaded, report.LastRun.Downloaded, report.LastRun.Conflicts, report.LastRun.Errors)
+				if report.LastRun.Message != "" {
+					fmt.Fprintf(tw, "Last message\t%s\n", sanitizeTerminal(report.LastRun.Message))
+				}
 			}
 			_ = tw.Flush()
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&configPath, "config", "", "Custom config path")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON output")
+	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum recent files/events included in JSON output")
+	return cmd
+}
+
+func newActivityCmd() *cobra.Command {
+	var (
+		configPath string
+		asJSON     bool
+		limit      int
+	)
+	cmd := &cobra.Command{
+		Use:   "activity",
+		Short: "Show recent sync activity events and recently synced files.",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			out := cmd.OutOrStdout()
+			report := buildStatusReport(configPath, limit)
+			act := ActivityReport{
+				LocalDir:     report.LocalDir,
+				RecentEvents: report.RecentEvents,
+				RecentFiles:  report.RecentFiles,
+				RecentRuns:   report.RecentRuns,
+			}
+			if asJSON {
+				return writeJSON(out, act)
+			}
+
+			if len(act.RecentEvents) > 0 {
+				fmt.Fprintln(out, "Recent Sync Activity")
+				tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(tw, "TIME\tACTION\tPATH\tDETAIL")
+				for _, ev := range act.RecentEvents {
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+						formatTS(ev.OccurredAt), ev.Action, sanitizeTerminal(ev.RelPath), sanitizeTerminal(ev.Detail))
+				}
+				_ = tw.Flush()
+				return nil
+			}
+
+			if len(act.RecentFiles) > 0 {
+				fmt.Fprintln(out, "Recently Synced Files")
+				tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(tw, "SYNCED\tSIZE\tPATH")
+				for _, f := range act.RecentFiles {
+					fmt.Fprintf(tw, "%s\t%s\t%s\n",
+						formatTS(f.LastSyncedAt), formatSize(f.Size), sanitizeTerminal(f.RelPath))
+				}
+				_ = tw.Flush()
+				return nil
+			}
+
+			fmt.Fprintln(out, "No sync activity recorded yet.")
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&configPath, "config", "", "Custom config path")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON output")
+	cmd.Flags().IntVarP(&limit, "limit", "n", 25, "Maximum items to return")
 	return cmd
 }
 
@@ -1004,6 +1301,18 @@ func newServiceCmd() *cobra.Command {
 		}
 	}
 
+	syncNowCmd := &cobra.Command{
+		Use:   "sync-now",
+		Short: "Trigger an immediate sync cycle on the running daemon (SIGUSR1).",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if !systemd.SignalServiceSync() {
+				return &ExitError{Code: 1, Err: errors.New("gdrive-sync service is not active")}
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "Triggered immediate sync.")
+			return nil
+		},
+	}
+
 	statusCmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show systemd --user status for gdrive-sync.",
@@ -1017,12 +1326,22 @@ func newServiceCmd() *cobra.Command {
 		},
 	}
 
-	var lines int
-	var follow bool
+	var (
+		lines  int
+		follow bool
+		asJSON bool
+	)
 	logsCmd := &cobra.Command{
 		Use:   "logs",
 		Short: "View journalctl logs for the gdrive-sync user service.",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if asJSON {
+				entries, err := systemd.ReadServiceLogs(lines)
+				if err != nil {
+					return err
+				}
+				return writeJSON(cmd.OutOrStdout(), entries)
+			}
 			rc := systemd.TailServiceLogs(lines, follow)
 			if rc != 0 {
 				return &ExitError{Code: rc}
@@ -1032,6 +1351,7 @@ func newServiceCmd() *cobra.Command {
 	}
 	logsCmd.Flags().IntVarP(&lines, "lines", "n", 50, "Number of log lines")
 	logsCmd.Flags().BoolVarP(&follow, "follow", "f", false, "Follow log output")
+	logsCmd.Flags().BoolVar(&asJSON, "json", false, "Emit structured JSON log entries")
 
 	svc.AddCommand(
 		installCmd,
@@ -1039,10 +1359,75 @@ func newServiceCmd() *cobra.Command {
 		makeActionCmd("start", "Start the systemd --user service.", "Service started."),
 		makeActionCmd("stop", "Stop the systemd --user service.", "Service stopped."),
 		makeActionCmd("restart", "Restart the systemd --user service.", "Service restarted."),
+		syncNowCmd,
 		statusCmd,
 		logsCmd,
 	)
 	return svc
+}
+
+func newPluginCmd() *cobra.Command {
+	pluginCmd := &cobra.Command{
+		Use:   "plugin",
+		Short: "Install or remove the bundled Omarchy shell bar plugin.",
+	}
+
+	var (
+		force   bool
+		enable  bool
+		section string
+		dir     string
+	)
+	installCmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install the bundled Omarchy bar plugin (io.github.jpo.gdrive-sync).",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			installedDir, err := omarchyplugin.Install(dir, force)
+			if err != nil {
+				return err
+			}
+			omarchyplugin.RescanShellPlugins()
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Installed Omarchy plugin %s to %s\n", omarchyplugin.PluginID, installedDir)
+			if enable {
+				if err := omarchyplugin.PutOnBar(section); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "Added %s to the Omarchy bar (%s section).\n", omarchyplugin.PluginID, section)
+			} else {
+				fmt.Fprintf(out, "Next step: run 'omarchy bar put %s --section right' to add it to your bar.\n", omarchyplugin.PluginID)
+			}
+			return nil
+		},
+	}
+	installCmd.Flags().BoolVar(&force, "force", false, "Overwrite even if the plugin directory is git-managed")
+	installCmd.Flags().BoolVar(&enable, "enable", false, "Also add the widget to the Omarchy bar")
+	installCmd.Flags().StringVar(&section, "section", "right", "Bar section to place the widget in when --enable is used")
+	installCmd.Flags().StringVar(&dir, "dir", "", "Custom plugin target directory")
+
+	var uninstallDir string
+	uninstallCmd := &cobra.Command{
+		Use:   "uninstall",
+		Short: "Remove the installed Omarchy bar plugin (io.github.jpo.gdrive-sync).",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			existed, err := omarchyplugin.Uninstall(uninstallDir)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if existed {
+				omarchyplugin.RescanShellPlugins()
+				fmt.Fprintf(out, "Removed Omarchy plugin %s.\n", omarchyplugin.PluginID)
+			} else {
+				fmt.Fprintf(out, "Omarchy plugin %s was not installed.\n", omarchyplugin.PluginID)
+			}
+			return nil
+		},
+	}
+	uninstallCmd.Flags().StringVar(&uninstallDir, "dir", "", "Custom plugin target directory")
+
+	pluginCmd.AddCommand(installCmd, uninstallCmd)
+	return pluginCmd
 }
 
 // Execute runs the CLI and returns the process exit code.

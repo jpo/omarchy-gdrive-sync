@@ -379,9 +379,10 @@ func (e *Engine) syncRemoteCache(
 }
 
 func (e *Engine) recordRunSummary(startedAt float64, res *models.SyncResult, retErr error) {
+	finishedAt := nowUnixFloat()
 	run := state.SyncRunInfo{
 		StartedAt:  startedAt,
-		FinishedAt: nowUnixFloat(),
+		FinishedAt: finishedAt,
 		Status:     "ok",
 	}
 	if retErr != nil {
@@ -392,17 +393,75 @@ func (e *Engine) recordRunSummary(startedAt float64, res *models.SyncResult, ret
 		} else {
 			run.Status = "error"
 		}
-	} else if res != nil {
-		run.Uploaded = len(res.Uploaded)
-		run.Downloaded = len(res.Downloaded)
-		run.DeletedLocal = len(res.DeletedLocal)
-		run.DeletedRemote = len(res.DeletedRemote)
-		run.Conflicts = len(res.Conflicts)
-		run.Errors = len(res.Errors)
-		if len(res.Errors) > 0 {
-			run.Status = "error"
-			run.Message = fmt.Sprintf("%d item(s) failed", len(res.Errors))
+		_ = e.State.RecordRun(run)
+		return
+	}
+	if res == nil {
+		_ = e.State.RecordRun(run)
+		return
+	}
+
+	run.Uploaded = len(res.Uploaded)
+	run.Downloaded = len(res.Downloaded)
+	run.DeletedLocal = len(res.DeletedLocal)
+	run.DeletedRemote = len(res.DeletedRemote)
+	run.Conflicts = len(res.Conflicts)
+	run.Errors = len(res.Errors)
+	if len(res.Errors) > 0 {
+		run.Status = "error"
+		limit := len(res.Errors)
+		if limit > 3 {
+			limit = 3
 		}
+		errParts := make([]string, 0, limit)
+		for _, item := range res.Errors[:limit] {
+			errParts = append(errParts, fmt.Sprintf("%s: %s", item.RelPath, item.Message))
+		}
+		run.Message = strings.Join(errParts, "; ")
 	}
 	_ = e.State.RecordRun(run)
+
+	events := make([]state.SyncEvent, 0,
+		len(res.Uploaded)+len(res.Downloaded)+
+			len(res.DeletedLocal)+len(res.DeletedRemote)+
+			len(res.MkdirLocal)+len(res.MkdirRemote)+
+			len(res.Conflicts)+len(res.Errors),
+	)
+	for _, p := range res.Uploaded {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "uploaded", RelPath: p})
+	}
+	for _, p := range res.Downloaded {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "downloaded", RelPath: p})
+	}
+	for _, p := range res.DeletedLocal {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "deleted_local", RelPath: p})
+	}
+	for _, p := range res.DeletedRemote {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "deleted_remote", RelPath: p})
+	}
+	for _, p := range res.MkdirLocal {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "mkdir_local", RelPath: p})
+	}
+	for _, p := range res.MkdirRemote {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "mkdir_remote", RelPath: p})
+	}
+	for _, c := range res.Conflicts {
+		events = append(events, state.SyncEvent{
+			OccurredAt: finishedAt,
+			Action:     "conflict",
+			RelPath:    c.OriginalPath,
+			Detail:     c.ConflictCopy,
+		})
+	}
+	for _, item := range res.Errors {
+		events = append(events, state.SyncEvent{
+			OccurredAt: finishedAt,
+			Action:     "error",
+			RelPath:    item.RelPath,
+			Detail:     item.Message,
+		})
+	}
+	if len(events) > 0 {
+		_ = e.State.RecordEvents(events)
+	}
 }

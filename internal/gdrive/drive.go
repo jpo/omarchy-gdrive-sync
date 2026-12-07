@@ -801,15 +801,30 @@ func (a *Adapter) ListDir(ctx context.Context, relPath string) ([]models.RemoteI
 	return out, nil
 }
 
-// DownloadFile downloads a binary file, exports a Workspace document, or renders a .desktop link
-// atomically to destPath while enforcing maxBytes on response streams.
-func (a *Adapter) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string, maxBytes *int64) error {
+// DownloadToFile streams a binary file, exported Workspace document, or rendered .desktop link
+// directly into an already-opened staging file descriptor while enforcing maxBytes and verifying
+// response completeness.
+func (a *Adapter) DownloadToFile(ctx context.Context, remote models.RemoteItem, dst *os.File, maxBytes *int64) error {
+	if dst == nil {
+		return errors.New("destination file is nil")
+	}
+	if err := dst.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := dst.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
 	if remote.ItemType == models.ItemTypeWorkspaceLink {
 		data, err := RenderDesktopLink(strings.TrimSuffix(path.Base(remote.RelPath), ".desktop"), remote.WebViewLink)
 		if err != nil {
 			return err
 		}
-		return atomicWriteFile(destPath, bytes.NewReader(data), nil, remote.Mtime)
+		if _, err := dst.Write(data); err != nil {
+			_ = dst.Truncate(0)
+			return err
+		}
+		return dst.Sync()
 	}
 
 	var reqURL string
@@ -831,47 +846,53 @@ func (a *Adapter) DownloadFile(ctx context.Context, remote models.RemoteItem, de
 	}
 	defer resp.Body.Close()
 
-	return atomicWriteFile(destPath, resp.Body, maxBytes, remote.Mtime)
+	var reader io.Reader = resp.Body
+	var limit int64
+	if maxBytes != nil && *maxBytes > 0 {
+		limit = *maxBytes
+		reader = io.LimitReader(resp.Body, limit+1)
+	}
+	n, err := io.Copy(dst, reader)
+	if err != nil {
+		_ = dst.Truncate(0)
+		return err
+	}
+	if limit > 0 && n > limit {
+		_ = dst.Truncate(0)
+		return fmt.Errorf("download exceeded max_file_size_mb limit (%d bytes)", limit)
+	}
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		_ = dst.Truncate(0)
+		return fmt.Errorf("short download (%d of %d Content-Length bytes): %w", n, resp.ContentLength, io.ErrUnexpectedEOF)
+	}
+	if remote.ItemType == models.ItemTypeFile && remote.Size > 0 && n != remote.Size {
+		_ = dst.Truncate(0)
+		return fmt.Errorf("short download (%d of %d expected remote bytes): %w", n, remote.Size, io.ErrUnexpectedEOF)
+	}
+	return dst.Sync()
 }
 
-func atomicWriteFile(destPath string, src io.Reader, maxBytes *int64, mtime float64) error {
+// DownloadFile downloads a binary file, exports a Workspace document, or renders a .desktop link
+// atomically to destPath while enforcing maxBytes on response streams.
+func (a *Adapter) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string, maxBytes *int64) error {
 	dir := filepath.Dir(destPath)
 	tmp, err := os.CreateTemp(dir, ".gdrive-sync-tmp-*")
 	if err != nil {
 		return err
 	}
 	tmpPath := tmp.Name()
-	cleanup := func() {
+	if err := a.DownloadToFile(ctx, remote, tmp, maxBytes); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-	}
-
-	var reader io.Reader = src
-	var limit int64
-	if maxBytes != nil && *maxBytes > 0 {
-		limit = *maxBytes
-		reader = io.LimitReader(src, limit+1)
-	}
-	n, err := io.Copy(tmp, reader)
-	if err != nil {
-		cleanup()
-		return err
-	}
-	if limit > 0 && n > limit {
-		cleanup()
-		return fmt.Errorf("download exceeded max_file_size_mb limit (%d bytes)", limit)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if mtime > 0 {
-		sec := int64(mtime)
-		nsec := int64((mtime - float64(sec)) * 1e9)
+	if remote.Mtime > 0 {
+		sec := int64(remote.Mtime)
+		nsec := int64((remote.Mtime - float64(sec)) * 1e9)
 		_ = os.Chtimes(tmpPath, time.Unix(sec, nsec), time.Unix(sec, nsec))
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
@@ -928,7 +949,10 @@ func (a *Adapter) UploadFile(ctx context.Context, relPath, localPath, parentID s
 
 	size := fi.Size()
 	mtimeRFC := fi.ModTime().UTC().Format(time.RFC3339Nano)
-	mimeType := mime.TypeByExtension(filepath.Ext(localPath))
+	mimeType := mime.TypeByExtension(path.Ext(relPath))
+	if mimeType == "" {
+		mimeType = mime.TypeByExtension(filepath.Ext(localPath))
+	}
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
