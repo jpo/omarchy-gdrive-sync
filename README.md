@@ -41,14 +41,24 @@ Two-way **Google Drive** (My Drive) sync CLI (`gdrive-sync`), `systemd --user` b
    - Choose **External** (or **Internal** if you use Google Workspace).
    - Fill in an app name (e.g. `gdrive-sync`) and your email.
    - Under **Test users**, add your own Google account email.
-   - *(Note: Google expires refresh tokens after **7 days** while an External consent screen is in "Testing" status — `gdrive-sync` will alert you via desktop notification when `gdrive-sync reauth` is needed. Workspace Internal apps and Published apps do not have the 7-day expiry.)*
+   - *(Note: Google expires refresh tokens after **7 days** while an External consent screen is in "Testing" status — `gdrive-sync` will alert you via desktop notification when `gdrive-sync reauth` is needed. Workspace Internal apps and Published apps do not have the 7-day expiry; for personal use, publishing the app and clicking through Google's unverified-app warning once during `gdrive-sync login` avoids the 7-day expiry.)*
 4. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**:
    - Application type: **Desktop app**.
    - Download the JSON file (e.g., save it with `chmod 600` at `~/.config/gdrive-sync/credentials.json`) **or** store the Client Secret in 1Password and reference it via `client_secret_ref = "op://..."`.
 
 ## Installation
 
-### Build from source (requires Go 1.26+)
+### Option 1: Prebuilt binary (GitHub Releases)
+
+Download the latest `linux_amd64` or `linux_arm64` archive from [GitHub Releases](https://github.com/jpo/omarchy-gdrive-sync/releases) and install `gdrive-sync` to `~/.local/bin/gdrive-sync`.
+
+### Option 2: `go install` (requires Go 1.26+)
+
+```bash
+go install github.com/jpo/omarchy-gdrive-sync/cmd/gdrive-sync@latest
+```
+
+### Option 3: Build from source
 
 ```bash
 git clone https://github.com/jpo/omarchy-gdrive-sync.git
