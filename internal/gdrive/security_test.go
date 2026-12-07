@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jpo/gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
 )
 
 func TestHostAllowlistAndHTTPSPinning(t *testing.T) {

@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jpo/gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
 )
 
 var trustedGoogleHostSuffixes = []string{

@@ -11,8 +11,8 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/jpo/gdrive-sync/internal/config"
-	"github.com/jpo/gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/config"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
 )
 
 // SyncRecord is the baseline metadata for a single synced path.

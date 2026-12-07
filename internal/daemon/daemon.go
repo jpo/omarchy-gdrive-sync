@@ -19,12 +19,12 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
-	"github.com/jpo/gdrive-sync/internal/config"
-	"github.com/jpo/gdrive-sync/internal/engine"
-	"github.com/jpo/gdrive-sync/internal/gdrive"
-	"github.com/jpo/gdrive-sync/internal/models"
-	"github.com/jpo/gdrive-sync/internal/notify"
-	"github.com/jpo/gdrive-sync/internal/state"
+	"github.com/jpo/omarchy-gdrive-sync/internal/config"
+	"github.com/jpo/omarchy-gdrive-sync/internal/engine"
+	"github.com/jpo/omarchy-gdrive-sync/internal/gdrive"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/notify"
+	"github.com/jpo/omarchy-gdrive-sync/internal/state"
 )
 
 // RemoteFactory constructs a RemoteDriveBackend for a sync cycle.

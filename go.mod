@@ -1,4 +1,4 @@
-module github.com/jpo/gdrive-sync
+module github.com/jpo/omarchy-gdrive-sync
 
 go 1.26.0
 

@@ -19,7 +19,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/jpo/gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
 )
 
 // GeneratePKCE produces a RFC 7636 code_verifier and S256 code_challenge.

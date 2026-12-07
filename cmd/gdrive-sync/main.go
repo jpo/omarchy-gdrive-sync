@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/jpo/gdrive-sync/internal/cli"
+	"github.com/jpo/omarchy-gdrive-sync/internal/cli"
 )
 
 func main() {

@@ -49,8 +49,8 @@ Two-way **Google Drive** (My Drive) sync CLI and `systemd --user` background dae
 ### Build from source (requires Go 1.26+)
 
 ```bash
-git clone https://github.com/jpo/gdrive-sync.git
-cd gdrive-sync
+git clone https://github.com/jpo/omarchy-gdrive-sync.git
+cd omarchy-gdrive-sync
 make install   # builds static binary and installs to ~/.local/bin/gdrive-sync
 ```
 

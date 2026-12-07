@@ -22,10 +22,10 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
-	"github.com/jpo/gdrive-sync/internal/config"
-	"github.com/jpo/gdrive-sync/internal/ignore"
-	"github.com/jpo/gdrive-sync/internal/models"
-	"github.com/jpo/gdrive-sync/internal/state"
+	"github.com/jpo/omarchy-gdrive-sync/internal/config"
+	"github.com/jpo/omarchy-gdrive-sync/internal/ignore"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/state"
 )
 
 func openRegularNoFollow(filePath string) (*os.File, os.FileInfo, error) {

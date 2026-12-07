@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jpo/gdrive-sync/internal/config"
-	"github.com/jpo/gdrive-sync/internal/gdrive"
-	"github.com/jpo/gdrive-sync/internal/models"
-	"github.com/jpo/gdrive-sync/internal/planner"
-	"github.com/jpo/gdrive-sync/internal/state"
+	"github.com/jpo/omarchy-gdrive-sync/internal/config"
+	"github.com/jpo/omarchy-gdrive-sync/internal/gdrive"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/planner"
+	"github.com/jpo/omarchy-gdrive-sync/internal/state"
 )
 
 type ScanProgressCallback func(foldersScanned, itemsFound int, currentPath string)

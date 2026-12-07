@@ -20,10 +20,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jpo/gdrive-sync/internal/config"
-	"github.com/jpo/gdrive-sync/internal/ignore"
-	"github.com/jpo/gdrive-sync/internal/models"
-	"github.com/jpo/gdrive-sync/internal/state"
+	"github.com/jpo/omarchy-gdrive-sync/internal/config"
+	"github.com/jpo/omarchy-gdrive-sync/internal/ignore"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/state"
 )
 
 func TestGeneratePKCE(t *testing.T) {

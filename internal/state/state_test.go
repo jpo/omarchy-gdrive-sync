@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/jpo/gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
 )
 
 func strPtr(s string) *string    { return &s }

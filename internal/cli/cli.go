@@ -17,13 +17,13 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/jpo/gdrive-sync/internal/config"
-	"github.com/jpo/gdrive-sync/internal/daemon"
-	"github.com/jpo/gdrive-sync/internal/engine"
-	"github.com/jpo/gdrive-sync/internal/gdrive"
-	"github.com/jpo/gdrive-sync/internal/models"
-	"github.com/jpo/gdrive-sync/internal/state"
-	"github.com/jpo/gdrive-sync/internal/systemd"
+	"github.com/jpo/omarchy-gdrive-sync/internal/config"
+	"github.com/jpo/omarchy-gdrive-sync/internal/daemon"
+	"github.com/jpo/omarchy-gdrive-sync/internal/engine"
+	"github.com/jpo/omarchy-gdrive-sync/internal/gdrive"
+	"github.com/jpo/omarchy-gdrive-sync/internal/models"
+	"github.com/jpo/omarchy-gdrive-sync/internal/state"
+	"github.com/jpo/omarchy-gdrive-sync/internal/systemd"
 )
 
 const Version = "0.1.0"
