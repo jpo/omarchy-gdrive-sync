@@ -72,7 +72,7 @@ func FromLocalDir(localDir string, ignorePatterns, includeFolders []string) (*Pa
 			return nil, fmt.Errorf("failed to stat %s: %w", ignoreFile, err)
 		}
 	} else {
-		f, err := os.OpenFile(ignoreFile, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		f, err := os.OpenFile(ignoreFile, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open %s: %w", ignoreFile, err)
 		}
@@ -84,9 +84,13 @@ func FromLocalDir(localDir string, ignorePatterns, includeFolders []string) (*Pa
 		if !st.Mode().IsRegular() {
 			return nil, fmt.Errorf("%s must be a regular file", ignoreFile)
 		}
-		data, err := io.ReadAll(f)
+		const maxIgnoreBytes = 1 << 20
+		data, err := io.ReadAll(io.LimitReader(f, maxIgnoreBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read %s: %w", ignoreFile, err)
+		}
+		if len(data) > maxIgnoreBytes {
+			return nil, fmt.Errorf("%s exceeds 1 MiB safety limit", ignoreFile)
 		}
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)

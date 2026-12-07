@@ -209,18 +209,124 @@ func createTempFileAt(dirFD int, prefix string) (*os.File, string, error) {
 	return os.NewFile(uintptr(fd), name), name, nil
 }
 
-func moveAtNoReplace(dirFD int, srcName, dstName string) error {
+func moveBetweenDirFDsNoReplace(srcDirFD int, srcName string, dstDirFD int, dstName string) error {
 	if !isSafeSingleName(srcName) || !isSafeSingleName(dstName) {
 		return fmt.Errorf("unsafe rename names %q -> %q", srcName, dstName)
 	}
-	err := unix.Renameat2(dirFD, srcName, dirFD, dstName, unix.RENAME_NOREPLACE)
+	err := unix.Renameat2(srcDirFD, srcName, dstDirFD, dstName, unix.RENAME_NOREPLACE)
 	if !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOSYS) {
 		return err
 	}
-	if err := unix.Linkat(dirFD, srcName, dirFD, dstName, 0); err != nil {
+	if err := unix.Linkat(srcDirFD, srcName, dstDirFD, dstName, 0); err != nil {
 		return err
 	}
-	return unix.Unlinkat(dirFD, srcName, 0)
+	return unix.Unlinkat(srcDirFD, srcName, 0)
+}
+
+func moveAtNoReplace(dirFD int, srcName, dstName string) error {
+	return moveBetweenDirFDsNoReplace(dirFD, srcName, dirFD, dstName)
+}
+
+// moveToLocalTrashAt moves baseName strictly out of the verified parentFD into FreeDesktop Trash
+// (or a verified .gdrive-sync-trash/<timestamp> directory beneath localDir) using FD-rooted
+// RENAME_NOREPLACE so a concurrent symlink swap on parent directories cannot escape localDir.
+func moveToLocalTrashAt(parentFD int, baseName, targetPath, localDir, expectedDirID string) (string, error) {
+	const maxTrashCollisionAttempts = 1000
+	if !isSafeSingleName(baseName) {
+		return "", fmt.Errorf("unsafe filename %q rejected", baseName)
+	}
+	st, err := lstatAt(parentFD, baseName)
+	if err != nil {
+		return "", err
+	}
+	if !statIsDir(st) && !statIsRegular(st) {
+		return "", fmt.Errorf("refusing to trash symlink or special file %q", baseName)
+	}
+	isFile := !statIsDir(st)
+
+	xdgData := os.Getenv("XDG_DATA_HOME")
+	if xdgData == "" {
+		home, _ := os.UserHomeDir()
+		xdgData = filepath.Join(home, ".local", "share")
+	}
+	trashFiles := filepath.Join(xdgData, "Trash", "files")
+	trashInfo := filepath.Join(xdgData, "Trash", "info")
+
+	if os.MkdirAll(trashFiles, 0o755) == nil && os.MkdirAll(trashInfo, 0o755) == nil {
+		if trashFD, openErr := unix.Open(trashFiles, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); openErr == nil {
+			defer unix.Close(trashFD)
+			cleanBase := truncateTrashName(baseName, isFile, 200)
+			candidate := cleanBase
+			foundSlot := false
+			for counter := 1; counter <= maxTrashCollisionAttempts; counter++ {
+				_, e1 := lstatAt(trashFD, candidate)
+				_, e2 := os.Lstat(filepath.Join(trashInfo, candidate+".trashinfo"))
+				if errors.Is(e1, os.ErrNotExist) && errors.Is(e2, os.ErrNotExist) {
+					foundSlot = true
+					break
+				}
+				if (e1 != nil && !errors.Is(e1, os.ErrNotExist)) || (e2 != nil && !errors.Is(e2, os.ErrNotExist)) {
+					break
+				}
+				if isFile {
+					stem, ext := splitStemExt(cleanBase)
+					candidate = fmt.Sprintf("%s.%d%s", stem, counter, ext)
+				} else {
+					candidate = fmt.Sprintf("%s.%d", cleanBase, counter)
+				}
+			}
+			if foundSlot {
+				dest := filepath.Join(trashFiles, candidate)
+				infoPath := filepath.Join(trashInfo, candidate+".trashinfo")
+				absPath, _ := filepath.Abs(targetPath)
+				deletionDate := time.Now().Format("2006-01-02T15:04:05")
+				infoContent := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encodeTrashPath(absPath), deletionDate)
+				if f, ferr := os.OpenFile(infoPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); ferr == nil {
+					_, writeErr := f.WriteString(infoContent)
+					closeErr := f.Close()
+					if writeErr == nil && closeErr == nil && moveBetweenDirFDsNoReplace(parentFD, baseName, trashFD, candidate) == nil {
+						return dest, nil
+					}
+					_ = os.Remove(infoPath)
+				}
+			}
+		}
+	}
+
+	stamp := time.Now().UTC().Format("20060102-150405")
+	fallbackRel := path.Join(".gdrive-sync-trash", stamp)
+	fallbackFD, _, fbErr := openVerifiedDirFD(localDir, expectedDirID, fallbackRel, true)
+	if fbErr != nil {
+		return "", fbErr
+	}
+	defer unix.Close(fallbackFD)
+
+	fallbackDir := filepath.Join(localDir, ".gdrive-sync-trash", stamp)
+	cleanBase := truncateTrashName(baseName, isFile, 200)
+	candidate := cleanBase
+	for counter := 1; counter <= maxTrashCollisionAttempts; counter++ {
+		_, lerr := lstatAt(fallbackFD, candidate)
+		if errors.Is(lerr, os.ErrNotExist) {
+			if err := moveBetweenDirFDsNoReplace(parentFD, baseName, fallbackFD, candidate); err != nil {
+				return "", err
+			}
+			return filepath.Join(fallbackDir, candidate), nil
+		}
+		if lerr != nil {
+			return "", lerr
+		}
+		if isFile {
+			stem, ext := splitStemExt(cleanBase)
+			candidate = fmt.Sprintf("%s.%d%s", stem, counter, ext)
+		} else {
+			candidate = fmt.Sprintf("%s.%d", cleanBase, counter)
+		}
+	}
+	fallbackName := truncateTrashName(cleanBase, isFile, 160) + "-" + uuid.New().String()
+	if err := moveBetweenDirFDsNoReplace(parentFD, baseName, fallbackFD, fallbackName); err != nil {
+		return "", err
+	}
+	return filepath.Join(fallbackDir, fallbackName), nil
 }
 
 func renameAtReplace(dirFD int, srcName, dstName string) error {

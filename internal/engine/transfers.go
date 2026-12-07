@@ -496,7 +496,7 @@ func (e *Engine) executeSingleAction(
 			return err
 		}
 		if e.Config.DeletePolicy == config.DeleteTrash {
-			if _, err := MoveToLocalTrash(localPath, localDir); err != nil {
+			if _, err := moveToLocalTrashAt(parentFD, baseName, localPath, localDir, expectedDirID); err != nil {
 				return err
 			}
 		} else if statIsDir(st) {

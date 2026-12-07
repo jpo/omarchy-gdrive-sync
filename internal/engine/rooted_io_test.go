@@ -356,3 +356,64 @@ func TestCommitDownloadedFileAtStaysPinnedToVerifiedDirFDAfterPathSwap(t *testin
 		t.Fatalf("expected pinned dir to preserve conflict copy %q, got=%q err=%v", conflictBase, string(gotOld), err)
 	}
 }
+
+func TestMoveToLocalTrashAtStaysPinnedToParentFDAfterPathSwap(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "xdg-data"))
+
+	localDir := filepath.Join(tmp, "GoogleDrive")
+	outsideDir := filepath.Join(tmp, "outside")
+	movedSub := filepath.Join(tmp, "moved-sub")
+
+	if err := os.MkdirAll(filepath.Join(localDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "sub", "target.txt"), []byte("synced-file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "target.txt"), []byte("outside-untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootInfo, err := os.Stat(localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedDirID := dirFSIdentity(rootInfo)
+
+	parentFD, _, err := openVerifiedDirFD(localDir, expectedDirID, "sub", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(parentFD)
+
+	// Swap localDir/sub with a symlink to outsideDir right before trashing via parentFD.
+	if err := os.Rename(filepath.Join(localDir, "sub"), movedSub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(localDir, "sub")); err != nil {
+		t.Fatal(err)
+	}
+
+	dest, err := moveToLocalTrashAt(parentFD, "target.txt", filepath.Join(localDir, "sub", "target.txt"), localDir, expectedDirID)
+	if err != nil {
+		t.Fatalf("moveToLocalTrashAt failed: %v", err)
+	}
+
+	// outsideDir/target.txt must remain completely untouched.
+	gotOut, err := os.ReadFile(filepath.Join(outsideDir, "target.txt"))
+	if err != nil || string(gotOut) != "outside-untouched" {
+		t.Fatalf("outsideDir/target.txt was touched! got=%q err=%v", string(gotOut), err)
+	}
+	// The pinned file from movedSub should have been moved to Trash.
+	if _, err := os.Stat(filepath.Join(movedSub, "target.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected pinned target.txt to be removed from movedSub, err=%v", err)
+	}
+	gotTrash, err := os.ReadFile(dest)
+	if err != nil || string(gotTrash) != "synced-file" {
+		t.Fatalf("expected trashed file content 'synced-file', got=%q err=%v", string(gotTrash), err)
+	}
+}

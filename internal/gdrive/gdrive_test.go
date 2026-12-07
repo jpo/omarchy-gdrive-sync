@@ -74,8 +74,8 @@ func TestPerformInteractiveLoginPKCE(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"user": map[string]any{
-					"displayName":  "Josh",
-					"emailAddress": "josh@example.com",
+					"displayName":  "Alice",
+					"emailAddress": "alice@example.com",
 					"permissionId": "perm-42",
 				},
 				"storageQuota": map[string]any{
@@ -128,7 +128,7 @@ func TestPerformInteractiveLoginPKCE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PerformInteractiveLogin failed: %v", err)
 	}
-	if sess.AccountEmail != "josh@example.com" || sess.PermissionID != "perm-42" {
+	if sess.AccountEmail != "alice@example.com" || sess.PermissionID != "perm-42" {
 		t.Fatalf("unexpected account info in session: %+v", sess)
 	}
 	if sess.RefreshToken != "refresh-1" {

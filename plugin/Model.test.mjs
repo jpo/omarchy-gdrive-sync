@@ -108,7 +108,7 @@ test("parseStatus ignores untrusted local_path on recent_files and derives from 
 test("shellQuote safely quotes paths containing spaces, quotes, and shell metacharacters", () => {
   assert.equal(Model.shellQuote("gdrive-sync"), "'gdrive-sync'")
   assert.equal(Model.shellQuote("/home/my user/.local/bin/gdrive-sync"), "'/home/my user/.local/bin/gdrive-sync'")
-  assert.equal(Model.shellQuote("/home/o'rourke/$(id)/gdrive-sync"), "'/home/o'\\''rourke/$(id)/gdrive-sync'")
+  assert.equal(Model.shellQuote("/home/o'malley/$(id)/gdrive-sync"), "'/home/o'\\''malley/$(id)/gdrive-sync'")
 })
 
 test("parseLogs cleans slog prefix and reverses to newest first", () => {

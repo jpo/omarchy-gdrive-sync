@@ -81,3 +81,21 @@ func TestFromLocalDirRejectsNonRegularGDriveIgnore(t *testing.T) {
 		t.Fatal("expected error when .gdriveignore is a directory")
 	}
 }
+
+func TestFromLocalDirRejectsSymlinkGDriveIgnore(t *testing.T) {
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "sync")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(tmp, "outside.ignore")
+	if err := os.WriteFile(outside, []byte("*.tmp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, ".gdriveignore")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FromLocalDir(dir, nil, nil); err == nil {
+		t.Fatal("expected error when .gdriveignore is a symlink")
+	}
+}
