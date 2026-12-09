@@ -4,7 +4,7 @@ Two-way **Google Drive** (My Drive) sync CLI (`gdrive-sync`), `systemd --user` b
 
 ![Omarchy Google Drive bar panel](preview.png)
 
-> **Status: Public Beta (`v0.2.0`)** — Always preview your first sync with `gdrive-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
+> **Status: Public Beta (`v0.3.0`)** — Always preview your first sync with `gdrive-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
 
 ## Features
 

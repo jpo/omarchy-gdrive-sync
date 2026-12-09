@@ -31,7 +31,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X github.com/jpo/omarchy-gdrive-sync/internal/cli.Version=...".
-var Version = "0.2.0"
+var Version = "0.3.0"
 
 // ExitError carries a specific process exit code.
 type ExitError struct {

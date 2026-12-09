@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.jpo.gdrive-sync",
   "name": "Google Drive",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "jpo",
   "license": "MIT",
   "description": "Google Drive sync status, recent synced files, and daemon logs in the Omarchy bar.",

@@ -4,7 +4,7 @@ BINARY := gdrive-sync
 INSTALL_DIR ?= $(HOME)/.local/bin
 PLUGIN_ID := io.github.jpo.gdrive-sync
 PLUGIN_DIR ?= $(HOME)/.config/omarchy/plugins/$(PLUGIN_ID)
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo 0.2.0)
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo 0.3.0)
 LDFLAGS := -s -w -X github.com/jpo/omarchy-gdrive-sync/internal/cli.Version=$(VERSION)
 
 build:
