@@ -1,16 +1,16 @@
 package gdrive
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -240,47 +240,184 @@ func LoadOAuthCredentialsFromFile(path string) (OAuthCredentials, error) {
 	}.withDefaults(), nil
 }
 
-// Is1PasswordAvailable returns true if the 1Password CLI (`op`) is installed on PATH.
-func Is1PasswordAvailable() bool {
-	_, err := exec.LookPath("op")
-	return err == nil
+// DefaultCredentialsPath returns ~/.config/gdrive-sync/credentials.json.
+func DefaultCredentialsPath() string {
+	return filepath.Join(config.GetConfigDir(), "credentials.json")
 }
 
-// ReadSecretFrom1Password fetches an OAuth client secret on-demand via `op read <op://...>`.
-func ReadSecretFrom1Password(ctx context.Context, secretRef string) (string, error) {
-	ref := strings.TrimSpace(secretRef)
-	if !strings.HasPrefix(ref, "op://") {
-		return "", fmt.Errorf("%w: client_secret_ref must be a 1Password secret reference starting with 'op://'", models.ErrGDriveSync)
-	}
-	for _, r := range ref {
-		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("%w: client_secret_ref contains invalid control characters", models.ErrGDriveSync)
-		}
-	}
-	opBin, err := exec.LookPath("op")
+func readRegularSmallFileNoFollow(p string, maxBytes int64) ([]byte, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return "", fmt.Errorf("%w: 1Password CLI ('op') not found on PATH; install 1Password CLI, set credentials_file, or enter client secret interactively", models.ErrGDriveSync)
+		return nil, err
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", p)
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d byte safety limit", p, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d byte safety limit", p, maxBytes)
+	}
+	return data, nil
+}
 
-	cmd := exec.CommandContext(cmdCtx, opBin, "read", "--no-newline", "--", ref)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
-			return "", fmt.Errorf("%w: timed out waiting for 1Password CLI ('op read') authorization", models.ErrGDriveSync)
-		}
-		errMsg := strings.TrimSpace(stderr.String())
-		if errMsg == "" {
-			errMsg = err.Error()
-		}
-		return "", fmt.Errorf("%w: 1Password CLI failed to read %q: %s", models.ErrGDriveSync, ref, errMsg)
+func parseAndValidateOAuthCredentialsJSON(raw []byte, label string) (OAuthCredentials, error) {
+	var parsed googleCredentialsJSON
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return OAuthCredentials{}, fmt.Errorf("failed to parse Google OAuth credentials JSON %s: %w", label, err)
 	}
-	secret := strings.TrimRight(stdout.String(), "\r\n")
-	if secret == "" {
-		return "", fmt.Errorf("%w: 1Password secret at %q was empty", models.ErrGDriveSync, ref)
+	block := parsed.Installed
+	if block == nil {
+		block = parsed.Web
 	}
-	return secret, nil
+	if block == nil || strings.TrimSpace(block.ClientID) == "" {
+		return OAuthCredentials{}, fmt.Errorf("credentials file %s does not contain an 'installed' Desktop OAuth client_id", label)
+	}
+	creds := OAuthCredentials{
+		ClientID:     strings.TrimSpace(block.ClientID),
+		ClientSecret: strings.TrimSpace(block.ClientSecret),
+		AuthURI:      strings.TrimSpace(block.AuthURI),
+		TokenURI:     strings.TrimSpace(block.TokenURI),
+	}.withDefaults()
+	if err := validateGoogleEndpoint(creds.AuthURI); err != nil {
+		return OAuthCredentials{}, fmt.Errorf("credentials file %s has untrusted auth_uri: %w", label, err)
+	}
+	if err := validateGoogleEndpoint(creds.TokenURI); err != nil {
+		return OAuthCredentials{}, fmt.Errorf("credentials file %s has untrusted token_uri: %w", label, err)
+	}
+	return creds, nil
+}
+
+// FindDownloadedOAuthCredentials scans downloadsDir (default ~/Downloads) for valid Google Cloud
+// Desktop OAuth JSON files, returning regular non-symlink matches ordered newest first.
+func FindDownloadedOAuthCredentials(downloadsDir string) []string {
+	if downloadsDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return nil
+		}
+		downloadsDir = filepath.Join(home, "Downloads")
+	}
+	entries, err := os.ReadDir(downloadsDir)
+	if err != nil {
+		return nil
+	}
+	type candidate struct {
+		path  string
+		mtime time.Time
+	}
+	var found []candidate
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := entry.Name()
+		lower := strings.ToLower(name)
+		if !strings.HasSuffix(lower, ".json") {
+			continue
+		}
+		if !strings.HasPrefix(lower, "client_secret") && !strings.Contains(lower, "credentials") && !strings.Contains(lower, "googleusercontent") {
+			continue
+		}
+		full := filepath.Join(downloadsDir, name)
+		raw, err := readRegularSmallFileNoFollow(full, 64<<10)
+		if err != nil {
+			continue
+		}
+		if _, err := parseAndValidateOAuthCredentialsJSON(raw, full); err != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		found = append(found, candidate{path: full, mtime: info.ModTime()})
+	}
+	sort.Slice(found, func(i, j int) bool {
+		return found[i].mtime.After(found[j].mtime)
+	})
+	out := make([]string, 0, len(found))
+	for _, c := range found {
+		out = append(out, c.path)
+	}
+	return out
+}
+
+// ImportOAuthCredentials validates srcPath as a Google OAuth credentials JSON (without following
+// symlinks), atomically writes it to destPath (default ~/.config/gdrive-sync/credentials.json)
+// with 0600 permissions inside a 0700 directory, and optionally removes srcPath when different.
+func ImportOAuthCredentials(srcPath, destPath string, removeSource bool) (string, OAuthCredentials, error) {
+	src := config.ExpandPath(strings.TrimSpace(srcPath))
+	if src == "" {
+		return "", OAuthCredentials{}, errors.New("source credentials path is empty")
+	}
+	if destPath == "" {
+		destPath = DefaultCredentialsPath()
+	} else {
+		destPath = config.ExpandPath(strings.TrimSpace(destPath))
+	}
+
+	raw, err := readRegularSmallFileNoFollow(src, 64<<10)
+	if err != nil {
+		return "", OAuthCredentials{}, fmt.Errorf("cannot read credentials file %s: %w", src, err)
+	}
+	creds, err := parseAndValidateOAuthCredentialsJSON(raw, src)
+	if err != nil {
+		return "", OAuthCredentials{}, err
+	}
+
+	srcAbs, _ := filepath.Abs(src)
+	destAbs, _ := filepath.Abs(destPath)
+	if srcAbs == destAbs {
+		_ = os.Chmod(destPath, 0o600)
+		return destPath, creds, nil
+	}
+
+	dir := filepath.Dir(destPath)
+	if err := config.EnsureDirForPrivateFile(dir, config.GetConfigDir()); err != nil {
+		return "", OAuthCredentials{}, err
+	}
+	tmp, err := os.CreateTemp(dir, ".credentials.json.tmp-*")
+	if err != nil {
+		return "", OAuthCredentials{}, err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", OAuthCredentials{}, err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", OAuthCredentials{}, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", OAuthCredentials{}, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", OAuthCredentials{}, err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", OAuthCredentials{}, err
+	}
+	_ = os.Chmod(destPath, 0o600)
+	if removeSource {
+		_ = os.Remove(src)
+	}
+	return destPath, creds, nil
 }

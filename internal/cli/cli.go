@@ -110,8 +110,14 @@ func promptLine(in *bufio.Reader, out io.Writer, label, def string) (string, err
 		fmt.Fprintf(out, "%s: ", label)
 	}
 	line, err := in.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if line == "" {
+				return "", io.EOF
+			}
+		} else {
+			return "", err
+		}
 	}
 	val := strings.TrimSpace(line)
 	if val == "" {
@@ -120,9 +126,9 @@ func promptLine(in *bufio.Reader, out io.Writer, label, def string) (string, err
 	return val, nil
 }
 
-func readSecretPrompt(in io.Reader, out io.Writer, prompt string) (string, error) {
+func readSecretPrompt(in *bufio.Reader, rawIn io.Reader, out io.Writer, prompt string) (string, error) {
 	fmt.Fprint(out, prompt)
-	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+	if f, ok := rawIn.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 		pw, err := term.ReadPassword(int(f.Fd()))
 		fmt.Fprintln(out)
 		if err != nil {
@@ -130,12 +136,52 @@ func readSecretPrompt(in io.Reader, out io.Writer, prompt string) (string, error
 		}
 		return string(pw), nil
 	}
-	reader := bufio.NewReader(in)
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
+	if in == nil {
+		in = bufio.NewReader(rawIn)
+	}
+	line, err := in.ReadString('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if line == "" {
+				return "", io.EOF
+			}
+		} else {
+			return "", err
+		}
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// ensureLocalDirSafe creates localDir unless state.db already tracks synced items
+// (or exists and cannot be read/verified); fails closed to protect the missing-root guard.
+func ensureLocalDirSafe(out io.Writer, localDir string) {
+	shouldCreateDir := true
+	if _, statErr := os.Stat(localDir); errors.Is(statErr, os.ErrNotExist) {
+		dbPath := config.GetStateDBPath()
+		if _, dbErr := os.Stat(dbPath); dbErr == nil {
+			st, openErr := state.Open(dbPath)
+			if openErr != nil {
+				shouldCreateDir = false
+				fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be opened (%v); refusing to recreate an empty directory.\n", localDir, openErr)
+			} else {
+				files, folders, countErr := st.CountItems()
+				_ = st.Close()
+				if countErr != nil {
+					shouldCreateDir = false
+					fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be read (%v); refusing to recreate an empty directory.\n", localDir, countErr)
+				} else if (files + folders) > 0 {
+					shouldCreateDir = false
+					fmt.Fprintf(out, "Warning: local_dir %s does not exist while state.db tracks %d item(s); refusing to recreate an empty directory.\n", localDir, files+folders)
+				}
+			}
+		} else if !errors.Is(dbErr, os.ErrNotExist) {
+			shouldCreateDir = false
+			fmt.Fprintf(out, "Warning: local_dir %s does not exist and state.db could not be checked (%v); refusing to recreate an empty directory.\n", localDir, dbErr)
+		}
+	}
+	if shouldCreateDir {
+		_ = os.MkdirAll(localDir, 0o755)
+	}
 }
 
 // NewRootCmd builds the gdrive-sync Cobra command tree.
@@ -149,6 +195,7 @@ func NewRootCmd() *cobra.Command {
 
 	root.AddCommand(
 		newVersionCmd(),
+		newSetupCmd(),
 		newInitCmd(),
 		newLoginCmd(),
 		newReauthCmd(),
@@ -216,7 +263,7 @@ func newInitCmd() *cobra.Command {
 			}
 
 			finalCredsFile := credentialsFile
-			if !cmd.Flags().Changed("credentials-file") {
+			if !cmd.Flags().Changed("credentials-file") && !cmd.Flags().Changed("client-id") {
 				v, err := promptLine(reader, out, "Google Cloud Desktop OAuth credentials.json path (blank to use client_id + 1Password/prompt)", existing.CredentialsFile)
 				if err != nil {
 					return err
@@ -330,37 +377,10 @@ func newInitCmd() *cobra.Command {
 				return fmt.Errorf("invalid configuration: %w", err)
 			}
 
-			// Fail closed: never recreate a missing local_dir when state.db already tracks items.
-			shouldCreateDir := true
-			if _, statErr := os.Stat(cfg.LocalDir); errors.Is(statErr, os.ErrNotExist) {
-				dbPath := config.GetStateDBPath()
-				if _, dbErr := os.Stat(dbPath); dbErr == nil {
-					st, openErr := state.Open(dbPath)
-					if openErr != nil {
-						shouldCreateDir = false
-						fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be opened (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, openErr)
-					} else {
-						files, folders, countErr := st.CountItems()
-						_ = st.Close()
-						if countErr != nil {
-							shouldCreateDir = false
-							fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be read (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, countErr)
-						} else if (files + folders) > 0 {
-							shouldCreateDir = false
-							fmt.Fprintf(out, "Warning: local_dir %s does not exist while state.db tracks %d item(s); refusing to recreate an empty directory.\n", cfg.LocalDir, files+folders)
-						}
-					}
-				} else if !errors.Is(dbErr, os.ErrNotExist) {
-					shouldCreateDir = false
-					fmt.Fprintf(out, "Warning: local_dir %s does not exist and state.db could not be checked (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, dbErr)
-				}
-			}
-			if shouldCreateDir {
-				_ = os.MkdirAll(cfg.LocalDir, 0o755)
-			}
+			ensureLocalDirSafe(out, cfg.LocalDir)
 
 			fmt.Fprintf(out, "Saved configuration to %s\n", saved)
-			fmt.Fprintln(out, "Next step: run 'gdrive-sync login' to authenticate with Google Drive via OAuth 2.0.")
+			fmt.Fprintln(out, "Next step: run 'gdrive-sync login' to authenticate with Google Drive via OAuth 2.0 (or run 'gdrive-sync setup' for the full guided wizard).")
 			return nil
 		},
 	}
@@ -379,24 +399,36 @@ func newInitCmd() *cobra.Command {
 	return cmd
 }
 
-func resolveOAuthCredentials(cmd *cobra.Command, cfg config.SyncConfig, promptSecret bool) (gdrive.OAuthCredentials, error) {
+func resolveOAuthCredentials(cmd *cobra.Command, cfg config.SyncConfig, reader *bufio.Reader, promptSecret bool) (gdrive.OAuthCredentials, error) {
 	out := cmd.OutOrStdout()
 	if cfg.CredentialsFile != "" {
 		return gdrive.LoadOAuthCredentialsFromFile(cfg.CredentialsFile)
 	}
 	if cfg.ClientID == "" {
-		return gdrive.OAuthCredentials{}, errors.New("neither credentials_file nor client_id is configured; run 'gdrive-sync init' first")
+		return gdrive.OAuthCredentials{}, errors.New("neither credentials_file nor client_id is configured; run 'gdrive-sync setup' first")
+	}
+	if reader == nil {
+		reader = bufio.NewReader(cmd.InOrStdin())
 	}
 	var secret string
+	needManual := true
 	if !promptSecret && cfg.ClientSecretRef != "" {
-		fmt.Fprintf(out, "Fetching OAuth client secret from 1Password (%s)...\n", cfg.ClientSecretRef)
-		s, err := gdrive.ReadSecretFrom1Password(cmd.Context(), cfg.ClientSecretRef)
+		fmt.Fprintf(out, "Fetching OAuth client secret from 1Password (%s)...\n", sanitizeTerminal(cfg.ClientSecretRef))
+		s, err := opReadSecretFn(cmd.Context(), cfg.ClientSecretRef)
 		if err != nil {
-			return gdrive.OAuthCredentials{}, err
+			fmt.Fprintf(out, "\n1Password lookup failed:\n  %s\n\n", sanitizeTerminal(gdrive.Diagnose1PasswordError(err)))
+			fallback, pErr := promptYesNo(reader, out, "Enter your Google OAuth client secret manually instead?", true)
+			if pErr != nil || !fallback {
+				return gdrive.OAuthCredentials{}, err
+			}
+			fmt.Fprintln(out, "Tip: Run 'gdrive-sync setup' anytime to update or clear your 1Password reference.")
+		} else {
+			secret = s
+			needManual = false
 		}
-		secret = s
-	} else {
-		s, err := readSecretPrompt(cmd.InOrStdin(), out, "Google OAuth client secret (leave blank if public client): ")
+	}
+	if needManual {
+		s, err := readSecretPrompt(reader, cmd.InOrStdin(), out, "Google OAuth client secret (leave blank if public client): ")
 		if err != nil {
 			return gdrive.OAuthCredentials{}, err
 		}
@@ -409,8 +441,13 @@ func resolveOAuthCredentials(cmd *cobra.Command, cfg config.SyncConfig, promptSe
 }
 
 func performLogin(cmd *cobra.Command, cfg config.SyncConfig, noBrowser, promptSecret bool) error {
+	reader := bufio.NewReader(cmd.InOrStdin())
+	return performLoginWithReader(cmd, cfg, reader, noBrowser, promptSecret)
+}
+
+func performLoginWithReader(cmd *cobra.Command, cfg config.SyncConfig, reader *bufio.Reader, noBrowser, promptSecret bool) error {
 	out := cmd.OutOrStdout()
-	creds, err := resolveOAuthCredentials(cmd, cfg, promptSecret)
+	creds, err := resolveOAuthCredentials(cmd, cfg, reader, promptSecret)
 	if err != nil {
 		return err
 	}
@@ -436,7 +473,7 @@ func performLogin(cmd *cobra.Command, cfg config.SyncConfig, noBrowser, promptSe
 	}
 	fmt.Fprintf(out, "Login successful! Connected to Google Drive as %s.\n", sanitizeTerminal(sess.AccountEmail))
 
-	if systemd.SignalServiceSync() {
+	if serviceSignalFn() {
 		fmt.Fprintln(out, "Signaled running gdrive-sync daemon to resume syncing.")
 	}
 	return nil
@@ -903,6 +940,7 @@ type SyncedFileSummary struct {
 
 // StatusReport is the structured payload emitted by `gdrive-sync status --json`.
 type StatusReport struct {
+	Version             string                 `json:"version,omitempty"`
 	Configured          bool                   `json:"configured"`
 	ConfigPath          string                 `json:"config_path"`
 	ConfigError         string                 `json:"config_error,omitempty"`
@@ -992,8 +1030,9 @@ func buildStatusReport(configPath string, limit int) StatusReport {
 	}
 
 	report := StatusReport{
+		Version:        Version,
 		ConfigPath:     cfgPath,
-		ServiceState:   systemd.GetServiceState(),
+		ServiceState:   serviceStateFn(),
 		StatusFilePath: config.GetStatusPath(),
 		RecentRuns:     []state.SyncRunInfo{},
 		RecentEvents:   []state.SyncEvent{},
@@ -1122,7 +1161,7 @@ func newStatusCmd() *cobra.Command {
 				} else if report.ClientSecretRef != "" {
 					opState := "op CLI not found"
 					if report.OnePasswordReady {
-						opState = "op CLI ready"
+						opState = "op CLI installed"
 					}
 					fmt.Fprintf(tw, "1Password secret\t%s (%s)\n", report.ClientSecretRef, opState)
 				} else if report.ClientID != "" {
@@ -1133,7 +1172,7 @@ func newStatusCmd() *cobra.Command {
 			} else if report.ConfigError != "" {
 				fmt.Fprintf(tw, "Config status\tinvalid (%s)\n", sanitizeTerminal(report.ConfigError))
 			} else {
-				fmt.Fprintf(tw, "Config status\tnot initialized (run 'gdrive-sync init')\n")
+				fmt.Fprintf(tw, "Config status\tnot initialized (run 'gdrive-sync setup')\n")
 			}
 
 			sessState := "none"
@@ -1245,12 +1284,25 @@ func newServiceCmd() *cobra.Command {
 		Short: "Manage the systemd --user background sync daemon.",
 	}
 
-	var enable bool
+	var (
+		enable     bool
+		configPath string
+	)
 	installCmd := &cobra.Command{
 		Use:   "install",
 		Short: "Install the systemd --user service unit for gdrive-sync.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			unitPath, err := systemd.InstallService(enable, "")
+			var execStart string
+			if cmd.Flags().Changed("config") {
+				if strings.TrimSpace(configPath) != "" {
+					execStart = systemd.ResolveExecStartWithConfig(configPath)
+				} else {
+					execStart = systemd.ResolveExecStart()
+				}
+			} else {
+				execStart = systemd.ResolveExecStartPreservingExisting()
+			}
+			unitPath, err := serviceInstallFn(enable, execStart)
 			if err != nil {
 				return fmt.Errorf("failed to install service: %w", err)
 			}
@@ -1264,6 +1316,7 @@ func newServiceCmd() *cobra.Command {
 		},
 	}
 	installCmd.Flags().BoolVar(&enable, "enable", true, "Enable and start immediately")
+	installCmd.Flags().StringVar(&configPath, "config", "", "Custom config path (preserves existing unit arguments when omitted)")
 
 	uninstallCmd := &cobra.Command{
 		Use:   "uninstall",
@@ -1287,7 +1340,7 @@ func newServiceCmd() *cobra.Command {
 			Use:   name,
 			Short: short,
 			RunE: func(cmd *cobra.Command, _ []string) error {
-				res := systemd.ServiceAction(name)
+				res := serviceActionFn(name)
 				if res.ExitCode != 0 {
 					msg := strings.TrimSpace(res.Stderr)
 					if msg == "" {
@@ -1305,7 +1358,7 @@ func newServiceCmd() *cobra.Command {
 		Use:   "sync-now",
 		Short: "Trigger an immediate sync cycle on the running daemon (SIGUSR1).",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if !systemd.SignalServiceSync() {
+			if !serviceSignalFn() {
 				return &ExitError{Code: 1, Err: errors.New("gdrive-sync service is not active")}
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), "Triggered immediate sync.")
@@ -1353,10 +1406,35 @@ func newServiceCmd() *cobra.Command {
 	logsCmd.Flags().BoolVarP(&follow, "follow", "f", false, "Follow log output")
 	logsCmd.Flags().BoolVar(&asJSON, "json", false, "Emit structured JSON log entries")
 
+	startCmd := &cobra.Command{
+		Use:   "start",
+		Short: "Start the systemd --user service (installs it automatically if not yet installed).",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if serviceStateFn() == "not-installed" {
+				unitPath, err := serviceInstallFn(true, "")
+				if err != nil {
+					return fmt.Errorf("failed to install and start service: %w", err)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Installed and started systemd user service: %s\n", unitPath)
+				return nil
+			}
+			res := serviceActionFn("start")
+			if res.ExitCode != 0 {
+				msg := strings.TrimSpace(res.Stderr)
+				if msg == "" {
+					msg = "failed to start service"
+				}
+				return &ExitError{Code: res.ExitCode, Err: errors.New(msg)}
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "Service started.")
+			return nil
+		},
+	}
+
 	svc.AddCommand(
 		installCmd,
 		uninstallCmd,
-		makeActionCmd("start", "Start the systemd --user service.", "Service started."),
+		startCmd,
 		makeActionCmd("stop", "Stop the systemd --user service.", "Service stopped."),
 		makeActionCmd("restart", "Restart the systemd --user service.", "Service restarted."),
 		syncNowCmd,

@@ -48,17 +48,27 @@ Two-way **Google Drive** (My Drive) sync CLI (`gdrive-sync`), `systemd --user` b
 
 ## Installation
 
-### Option 1: Prebuilt binary (GitHub Releases)
+### Option 1: Omarchy Bar Plugin (Recommended — no Go required)
+
+Add the plugin in Omarchy:
+
+```bash
+omarchy plugin add https://github.com/jpo/omarchy-gdrive-sync.git --enable
+```
+
+Then click the **Google Drive** icon in your top bar and choose **Install Google Drive CLI**. The plugin downloads the SHA-256-verified prebuilt binary for your architecture (`amd64`/`arm64`) to `~/.local/bin/gdrive-sync` and immediately launches the guided `gdrive-sync setup` wizard.
+
+### Option 2: Prebuilt binary (GitHub Releases)
 
 Download the latest `linux_amd64` or `linux_arm64` archive from [GitHub Releases](https://github.com/jpo/omarchy-gdrive-sync/releases) and install `gdrive-sync` to `~/.local/bin/gdrive-sync`.
 
-### Option 2: `go install` (requires Go 1.26+)
+### Option 3: `go install` (requires Go 1.26+)
 
 ```bash
 go install github.com/jpo/omarchy-gdrive-sync/cmd/gdrive-sync@latest
 ```
 
-### Option 3: Build from source
+### Option 4: Build from source
 
 ```bash
 git clone https://github.com/jpo/omarchy-gdrive-sync.git
@@ -67,6 +77,15 @@ make install   # builds static binary and installs to ~/.local/bin/gdrive-sync
 ```
 
 ## Quick Start
+
+Run the guided setup wizard — it walks you through creating or importing your Google Cloud Desktop OAuth JSON (auto-detecting downloads in `~/Downloads`), signs in via OAuth 2.0, previews and runs your first sync, enables the background daemon, and optionally installs the Omarchy bar widget:
+
+```bash
+gdrive-sync setup
+```
+
+<details>
+<summary>Or run each step manually</summary>
 
 ```bash
 # 1. Interactive configuration (~/.config/gdrive-sync/config.toml)
@@ -91,6 +110,8 @@ gdrive-sync service install --enable
 # 7. Install and enable the Omarchy shell bar widget
 gdrive-sync plugin install --enable
 ```
+
+</details>
 
 ## Configuration
 
@@ -138,6 +159,7 @@ You can also place a `.gdriveignore` file in your `local_dir` (one glob pattern 
 
 | Command | Description |
 | --- | --- |
+| `gdrive-sync setup` | Guided first-run wizard (OAuth credentials import, config, login, dry-run/sync, daemon, Omarchy bar widget) |
 | `gdrive-sync init` | Create or update `~/.config/gdrive-sync/config.toml` |
 | `gdrive-sync login [--refresh] [--no-browser]` | Authenticate with Google Drive via OAuth 2.0 PKCE and cache session |
 | `gdrive-sync reauth [--no-browser]` | Refresh Google OAuth session and nudge running daemon |
@@ -158,25 +180,25 @@ This repository is also a directly installable Omarchy shell plugin ([`manifest.
 
 - **Live bar indicator**: Up to date, actively syncing, paused, or urgent alert on OAuth expiration / sync error.
 - **Reactive updates**: Watches `~/.local/state/gdrive-sync/status.json` via `FileView` so status updates immediately when the daemon or CLI syncs without polling.
-- **Keyboard-driven panel**: Pause/resume daemon toggle (`p`), *Sync now* (`s`), *Open folder* (`o`), *Tail logs* (`l`), *Refresh* (`r`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
+- **Keyboard-driven panel**: Pause/resume (or one-click enable) daemon toggle (`p`), *Sync now* (`s`), *Open folder* (`o`), *Configure / Setup* (`c`), *Tail logs* (`l`), *Refresh* (`r`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
 
 ### Dependencies
 
-- **Required**: Omarchy 4.5 / 4.6+ shell (`omarchy-shell`) and the `gdrive-sync` CLI binary in your `PATH` (or `~/.local/bin/gdrive-sync`). Installing the bar plugin via `omarchy plugin add` only installs the QML widget — install the `gdrive-sync` binary using [Installation](#installation) above and complete `gdrive-sync init` + `gdrive-sync login`.
-- **Optional**: [`1password-cli`](https://developer.1password.com/docs/cli/) (`op`) for fetching your Google OAuth client secret via `client_secret_ref = "op://..."` during `login`/`reauth`, and `libnotify` (`notify-send`) for desktop notifications.
+- **Required**: Omarchy 4.5 / 4.6+ shell (`omarchy-shell`) and the `gdrive-sync` CLI binary in your `PATH` (or `~/.local/bin/gdrive-sync`). If you add the plugin via `omarchy plugin add` without the CLI installed (and without Go), clicking the bar icon offers a one-click verified binary installer and launches `gdrive-sync setup`. When the plugin is later updated via `omarchy plugin update`, the panel also detects an older CLI binary and offers a one-click update.
+- **Optional**: [`1password-cli`](https://developer.1password.com/docs/cli/) (`op`) for automatic Google OAuth secret lookup and retrieval during `setup`/`login`/`reauth`, and `libnotify` (`notify-send`) for desktop notifications.
 
 ### Installing the Plugin
 
-Install the plugin either from the bundled CLI binary (recommended for AUR / GitHub Release installs):
-
-```bash
-gdrive-sync plugin install --enable
-```
-
-Or directly via Omarchy's native git plugin manager (after installing the `gdrive-sync` CLI binary):
+Install directly via Omarchy's native git plugin manager (no Go required — click the bar icon afterward to install the prebuilt CLI and run guided setup):
 
 ```bash
 omarchy plugin add https://github.com/jpo/omarchy-gdrive-sync.git --enable
+```
+
+Or install the bundled plugin from an existing CLI binary (recommended for AUR / GitHub Release CLI installs):
+
+```bash
+gdrive-sync plugin install --enable
 ```
 
 ## Uninstall

@@ -57,6 +57,7 @@ function cleanPlainText(value, maxLen) {
 function defaultStatus() {
   return {
     ok: true,
+    cliVersion: "",
     configured: false,
     accountEmail: "",
     localDir: "",
@@ -206,6 +207,20 @@ function mergeFiles(recentEvents, recentFiles, localDir) {
   return out
 }
 
+function parseProbeOutput(raw) {
+  var text = String(raw || "")
+  var nl = text.indexOf("\n")
+  if (nl < 0) {
+    return { binary: "", payload: text }
+  }
+  var first = text.substring(0, nl).replace(/\r$/, "")
+  var trimmed = first.trim()
+  if (trimmed === "" || trimmed.indexOf("{") === 0) {
+    return { binary: "", payload: text }
+  }
+  return { binary: first, payload: text.substring(nl + 1) }
+}
+
 function parseStatus(raw) {
   var text = String(raw || "").trim()
   if (text === "") return defaultStatus()
@@ -228,6 +243,7 @@ function parseStatus(raw) {
     var accountEmail = cleanPlainText(parsed.account_email || sessionEmail, 128)
     return {
       ok: true,
+      cliVersion: cleanPlainText(parsed.version || "", 32),
       configured: parsed.configured === true,
       accountEmail: accountEmail,
       localDir: localDir,
@@ -301,6 +317,42 @@ function parseLogs(raw) {
   }
 }
 
+function parsePluginVersion(raw) {
+  var text = String(raw || "").trim()
+  if (text === "") return ""
+  try {
+    var parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object") return ""
+    return cleanPlainText(parsed.version || "", 32)
+  } catch (_e) {
+    return ""
+  }
+}
+
+function parseCliVersionOutput(raw) {
+  var text = cleanPlainText(raw || "", 128)
+  if (text === "") return ""
+  var m = text.match(/\bv?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b/)
+  return m ? m[1] : ""
+}
+
+function parseSemver(versionStr) {
+  var m = String(versionStr || "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)/)
+  if (!m) return null
+  return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)]
+}
+
+function isCliOutdated(cliVersion, pluginVersion) {
+  var target = parseSemver(pluginVersion)
+  var current = parseSemver(cliVersion)
+  if (!target || !current) return false
+  for (var i = 0; i < 3; i++) {
+    if (current[i] < target[i]) return true
+    if (current[i] > target[i]) return false
+  }
+  return false
+}
+
 function deriveOverallState(opts) {
   if (!opts || !opts.installed) return "not_installed"
   if (!opts.configured) return "not_configured"
@@ -309,7 +361,10 @@ function deriveOverallState(opts) {
   if (liveState === "auth_required" || (opts.lastRunStatus === "auth_required") || !opts.sessionPresent) {
     return "auth_required"
   }
-  if (!opts.active) return "paused"
+  if (!opts.active) {
+    if (opts.serviceState === "not-installed") return "not_enabled"
+    return "paused"
+  }
   if (liveState === "error" || opts.lastRunStatus === "error") return "error"
   return "idle"
 }
@@ -434,7 +489,12 @@ if (typeof module !== "undefined") {
     shellQuote: shellQuote,
     joinLocalPath: joinLocalPath,
     defaultStatus: defaultStatus,
+    parseProbeOutput: parseProbeOutput,
     parseStatus: parseStatus,
+    parsePluginVersion: parsePluginVersion,
+    parseCliVersionOutput: parseCliVersionOutput,
+    parseSemver: parseSemver,
+    isCliOutdated: isCliOutdated,
     parseLiveStatus: parseLiveStatus,
     parseLogs: parseLogs,
     mergeFiles: mergeFiles,

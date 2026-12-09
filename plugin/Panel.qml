@@ -14,7 +14,7 @@ Panel {
   manageIpc: false
 
   // Optional override for `omarchy agent look plugin --set previewState=...`
-  // Values: "", "idle", "syncing", "auth_required", "error", "paused", "not_configured"
+  // Values: "", "idle", "syncing", "auth_required", "error", "paused", "not_enabled", "not_configured", "not_installed", "update_available"
   property string previewState: ""
   property string activeTab: "files" // "files" | "logs"
   property string focusSection: "files" // "header" | "alert" | "files" | "logs"
@@ -30,11 +30,14 @@ Panel {
     directory: Qt.resolvedUrl("i18n")
   }
 
-  readonly property string effectiveState: previewState !== "" ? previewState : svc.overallState
+  readonly property string effectiveState: previewState !== "" ? (previewState === "update_available" ? "idle" : previewState) : svc.overallState
   readonly property bool isConfigured: previewState !== "" ? (previewState !== "not_configured" && previewState !== "not_installed") : svc.configured
   readonly property bool isInstalled: previewState !== "" ? (previewState !== "not_installed") : svc.installed
-  readonly property bool isActive: previewState !== "" ? (previewState !== "paused" && previewState !== "not_configured" && previewState !== "not_installed") : svc.active
+  readonly property bool isUpdateAvailable: previewState !== "" ? (previewState === "update_available") : svc.cliOutdated
+  readonly property bool isNotEnabled: effectiveState === "not_enabled"
+  readonly property bool isActive: previewState !== "" ? (previewState !== "paused" && previewState !== "not_enabled" && previewState !== "not_configured" && previewState !== "not_installed") : svc.active
   readonly property bool isSyncing: effectiveState === "syncing"
+  readonly property bool isManualSyncing: isSyncing && !svc.running && previewState === ""
   readonly property bool isAuthRequired: effectiveState === "auth_required"
   readonly property bool isAlert: effectiveState === "auth_required" || effectiveState === "error"
 
@@ -78,6 +81,7 @@ Panel {
     if (effectiveState === "syncing") return strings.t("meta.syncing")
     if (effectiveState === "auth_required") return strings.t("meta.authRequired")
     if (effectiveState === "error") return strings.t("meta.error")
+    if (effectiveState === "not_enabled") return strings.t("meta.notEnabled")
     if (effectiveState === "paused") return strings.t("meta.paused")
     if (effectiveState === "not_configured") return strings.t("meta.notConfigured")
     if (effectiveState === "not_installed") return strings.t("meta.notInstalled")
@@ -88,6 +92,7 @@ Panel {
     if (effectiveState === "syncing") return strings.t("tooltip.syncing")
     if (effectiveState === "auth_required") return strings.t("tooltip.authRequired")
     if (effectiveState === "error") return strings.t("tooltip.error")
+    if (effectiveState === "not_enabled") return strings.t("tooltip.notEnabled")
     if (effectiveState === "paused") return strings.t("tooltip.paused")
     if (effectiveState === "not_configured") return strings.t("tooltip.notConfigured")
     if (effectiveState === "not_installed") return strings.t("tooltip.notInstalled")
@@ -128,7 +133,7 @@ Panel {
   }
 
   function ensureCursor() {
-    if (!isInstalled || !isConfigured || isAuthRequired) {
+    if (!isInstalled || isUpdateAvailable || !isConfigured || isAuthRequired || isNotEnabled) {
       focusSection = "alert"
       itemIndex = 0
       return
@@ -196,11 +201,14 @@ Panel {
   }
 
   function activateCursor() {
+    if (!svc.hasLoaded && previewState === "") return
     ensureCursor()
     if (focusSection === "alert") {
-      if (!isInstalled) return
-      if (!isConfigured) svc.openSetup()
+      if (!isInstalled) svc.openInstall()
+      else if (isUpdateAvailable) svc.openUpgrade()
+      else if (!isConfigured) svc.openSetup()
       else if (isAuthRequired) svc.openReauth()
+      else if (isNotEnabled) svc.enableService()
       return
     }
     if (focusSection === "header") {
@@ -318,7 +326,8 @@ Panel {
         else if (t === "s" || t === "S") svc.syncNow()
         else if (t === "o" || t === "O") svc.openFolder()
         else if (t === "l" || t === "L") svc.openLiveLogs()
-        else if (t === "p" || t === "P") svc.toggleService()
+        else if (t === "c" || t === "C") { if (root.isInstalled) svc.openSetup() }
+        else if (t === "p" || t === "P") { if (!root.isManualSyncing) svc.toggleService() }
         else if (t === "1") root.switchTab("files")
         else if (t === "2") root.switchTab("logs")
       }
@@ -367,16 +376,24 @@ Panel {
                 ToggleSwitch {
                   id: powerSwitch
                   visible: root.isInstalled && root.isConfigured
+                  enabled: !root.isManualSyncing
                   checked: root.isActive
                   busy: svc.busy
                   hasCursor: header.ringVisible
                   foreground: hero.foreground
                   onHovered: function(on) { if (on) header.focusHero() }
-                  onToggled: svc.toggleService()
+                  onToggled: if (!root.isManualSyncing) svc.toggleService()
 
                   PanelToolTip {
                     visible: powerSwitch.containsMouse
-                    text: root.isActive ? strings.t("toggle.pause") : strings.t("toggle.resume")
+                    text: Model.sanitizeText(
+                      root.isManualSyncing
+                        ? strings.t("toggle.manualSync")
+                        : (root.isActive
+                          ? strings.t("toggle.pause")
+                          : (root.isNotEnabled ? strings.t("toggle.enable") : strings.t("toggle.resume"))),
+                      120
+                    )
                     fontFamily: hero.fontFamily
                   }
                 }
@@ -442,9 +459,9 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          // Call-to-action card for Reauth / Setup / Not Installed
+          // Call-to-action card for Install / Update CLI / Setup / Reauth / Enable Background Sync
           AlertActionRow {
-            visible: !root.isInstalled || !root.isConfigured || root.isAuthRequired
+            visible: (svc.hasLoaded || root.previewState !== "") && (!root.isInstalled || root.isUpdateAvailable || !root.isConfigured || root.isAuthRequired || root.isNotEnabled)
             width: parent.width
           }
 
@@ -471,8 +488,16 @@ Panel {
             Item { Layout.fillWidth: true }
 
             PanelActionButton {
+              iconText: "󰒓"
+              tooltipText: Model.sanitizeText(strings.t("action.configure"), 120)
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: svc.openSetup()
+            }
+
+            PanelActionButton {
               iconText: "󰆍"
-              tooltipText: strings.t("action.liveLogs")
+              tooltipText: Model.sanitizeText(strings.t("action.liveLogs"), 120)
               foreground: root.foreground
               fontFamily: root.fontFamily
               onClicked: svc.openLiveLogs()
@@ -480,7 +505,7 @@ Panel {
 
             PanelActionButton {
               iconText: "󰑐"
-              tooltipText: strings.t("action.refresh")
+              tooltipText: Model.sanitizeText(strings.t("action.refresh"), 120)
               foreground: root.foreground
               fontFamily: root.fontFamily
               enabled: !svc.busy
@@ -714,15 +739,17 @@ Panel {
     MouseArea {
       anchors.fill: parent
       hoverEnabled: true
-      cursorShape: root.isInstalled ? Qt.PointingHandCursor : Qt.ArrowCursor
-      enabled: root.isInstalled
+      cursorShape: Qt.PointingHandCursor
       onEntered: {
         root.cursorActive = true
         root.focusSection = "alert"
       }
       onClicked: {
-        if (!root.isConfigured) svc.openSetup()
+        if (!root.isInstalled) svc.openInstall()
+        else if (root.isUpdateAvailable) svc.openUpgrade()
+        else if (!root.isConfigured) svc.openSetup()
         else if (root.isAuthRequired) svc.openReauth()
+        else if (root.isNotEnabled) svc.enableService()
       }
     }
 
@@ -737,8 +764,10 @@ Panel {
 
       Text {
         textFormat: Text.PlainText
-        text: root.isAuthRequired ? "󰌋" : "󰀦"
-        color: root.isAuthRequired ? root.urgent : root.foreground
+        text: !root.isInstalled
+          ? "󰇚"
+          : (root.isUpdateAvailable ? "󰚰" : (root.isAuthRequired ? "󰌋" : (root.isNotEnabled ? "󰐊" : "󰀦")))
+        color: root.isAuthRequired && !root.isUpdateAvailable ? root.urgent : root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.heading
         Layout.alignment: Qt.AlignVCenter
@@ -753,7 +782,11 @@ Panel {
           Layout.fillWidth: true
           text: !root.isInstalled
             ? strings.t("action.notInstalled")
-            : (!root.isConfigured ? strings.t("action.setup") : strings.t("action.reauth"))
+            : (root.isUpdateAvailable
+              ? strings.t("action.updateCli")
+              : (!root.isConfigured
+                ? strings.t("action.setup")
+                : (root.isAuthRequired ? strings.t("action.reauth") : strings.t("action.enableDaemon"))))
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
@@ -765,7 +798,11 @@ Panel {
           Layout.fillWidth: true
           text: !root.isInstalled
             ? strings.t("action.notInstalledHelp")
-            : (!root.isConfigured ? strings.t("action.setupHelp") : strings.t("action.reauthHelp"))
+            : (root.isUpdateAvailable
+              ? strings.t("action.updateCliHelp").arg(svc.pluginVersion !== "" ? svc.pluginVersion : "latest")
+              : (!root.isConfigured
+                ? strings.t("action.setupHelp")
+                : (root.isAuthRequired ? strings.t("action.reauthHelp") : strings.t("action.enableDaemonHelp"))))
           color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption

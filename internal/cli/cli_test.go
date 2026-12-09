@@ -141,6 +141,9 @@ func TestStatusJSONActivityAndPluginCommands(t *testing.T) {
 	if !report.Configured || report.AccountEmail != "alice@gmail.com" || report.TrackedFiles != 1 {
 		t.Fatalf("unexpected status report: %+v", report)
 	}
+	if report.Version != Version {
+		t.Fatalf("expected status version %q, got %q", Version, report.Version)
+	}
 	if len(report.RecentEvents) != 1 || len(report.RecentFiles) != 1 {
 		t.Fatalf("expected 1 recent event and 1 recent file, got %d/%d", len(report.RecentEvents), len(report.RecentFiles))
 	}

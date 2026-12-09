@@ -309,7 +309,7 @@ func Load(path string) (SyncConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return SyncConfig{}, fmt.Errorf("configuration not found at %s. Run 'gdrive-sync init' first: %w", path, os.ErrNotExist)
+			return SyncConfig{}, fmt.Errorf("configuration not found at %s. Run 'gdrive-sync setup' (or 'gdrive-sync init') first: %w", path, os.ErrNotExist)
 		}
 		return SyncConfig{}, err
 	}

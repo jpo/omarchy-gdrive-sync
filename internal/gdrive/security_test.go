@@ -188,3 +188,56 @@ func TestAdapterDownloadToFileStreamsDirectlyIntoFD(t *testing.T) {
 		t.Fatalf("unexpected DownloadToFile content: got=%q err=%v", string(got), err)
 	}
 }
+
+func TestFindAndImportOAuthCredentialsSecurity(t *testing.T) {
+	tmp := t.TempDir()
+	downloads := filepath.Join(tmp, "Downloads")
+	if err := os.MkdirAll(downloads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	validJSON := `{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec-abc","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token"}}`
+	evilJSON := `{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec-abc","auth_uri":"https://evil.example.com/auth","token_uri":"https://oauth2.googleapis.com/token"}}`
+
+	validFile := filepath.Join(downloads, "client_secret_123.apps.googleusercontent.com.json")
+	evilFile := filepath.Join(downloads, "client_secret_evil.json")
+	unrelatedFile := filepath.Join(downloads, "notes.json")
+	outsideFile := filepath.Join(tmp, "outside.json")
+	symlinkFile := filepath.Join(downloads, "client_secret_sym.json")
+
+	_ = os.WriteFile(validFile, []byte(validJSON), 0o644)
+	_ = os.WriteFile(evilFile, []byte(evilJSON), 0o644)
+	_ = os.WriteFile(unrelatedFile, []byte(`{"hello":"world"}`), 0o644)
+	_ = os.WriteFile(outsideFile, []byte(validJSON), 0o600)
+	_ = os.Symlink(outsideFile, symlinkFile)
+
+	found := FindDownloadedOAuthCredentials(downloads)
+	if len(found) != 1 || found[0] != validFile {
+		t.Fatalf("expected only valid non-symlink credentials JSON, got %v", found)
+	}
+
+	dest := filepath.Join(tmp, "cfg", "credentials.json")
+	// Symlink source must be rejected by ImportOAuthCredentials.
+	if _, _, err := ImportOAuthCredentials(symlinkFile, dest, false); err == nil {
+		t.Fatal("expected symlink source to be rejected")
+	}
+	// Untrusted auth_uri must be rejected by ImportOAuthCredentials.
+	if _, _, err := ImportOAuthCredentials(evilFile, dest, false); err == nil {
+		t.Fatal("expected untrusted auth_uri to be rejected")
+	}
+
+	saved, creds, err := ImportOAuthCredentials(validFile, dest, true)
+	if err != nil {
+		t.Fatalf("ImportOAuthCredentials failed: %v", err)
+	}
+	if saved != dest || creds.ClientID != "123.apps.googleusercontent.com" {
+		t.Fatalf("unexpected import result: saved=%q creds=%+v", saved, creds)
+	}
+	fi, err := os.Stat(dest)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on imported credentials, got %v err=%v", fi.Mode().Perm(), err)
+	}
+	if _, err := os.Stat(validFile); !os.IsNotExist(err) {
+		t.Fatalf("expected source file in Downloads to be removed when removeSource=true")
+	}
+}

@@ -23,11 +23,19 @@ func TestInstallAndUninstall(t *testing.T) {
 		"plugin/Panel.qml",
 		"plugin/Service.qml",
 		"plugin/Model.js",
+		"plugin/bootstrap.sh",
 		"plugin/i18n/en.json",
 	} {
-		data, err := os.ReadFile(filepath.Join(dest, rel))
+		full := filepath.Join(dest, rel)
+		data, err := os.ReadFile(full)
 		if err != nil || len(data) == 0 {
 			t.Fatalf("expected non-empty %s, err=%v", rel, err)
+		}
+		if strings.HasSuffix(rel, ".sh") {
+			fi, err := os.Stat(full)
+			if err != nil || fi.Mode().Perm()&0o111 == 0 {
+				t.Fatalf("expected %s to be executable, got mode %v err=%v", rel, fi.Mode().Perm(), err)
+			}
 		}
 	}
 

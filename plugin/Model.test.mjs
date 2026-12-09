@@ -127,11 +127,14 @@ test("deriveOverallState and barGlyph handle all UI states", () => {
   assert.equal(Model.deriveOverallState({ installed: true, configured: false }), "not_configured")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, liveState: "syncing" }), "syncing")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: false, active: true }), "auth_required")
+  assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: false, serviceState: "not-installed" }), "not_enabled")
+  assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: false, serviceState: "inactive" }), "paused")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: false }), "paused")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: true, liveState: "error" }), "error")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: true, liveState: "idle" }), "idle")
 
   assert.equal(Model.barGlyph("idle"), "󰊶")
+  assert.equal(Model.barGlyph("not_enabled"), "󰊶")
   assert.equal(Model.barGlyph("syncing"), "󰘿")
   assert.equal(Model.barGlyph("auth_required"), "󰧠")
   assert.equal(Model.barGlyph("error"), "󰧠")
@@ -141,4 +144,40 @@ test("runSummary and relativeTime format concisely", () => {
   const nowMs = 1700000320 * 1000
   const run = { finishedAt: 1700000200, uploaded: 3, downloaded: 1, conflicts: 0, errors: 0 }
   assert.equal(Model.runSummary(run, nowMs), "2m ago · ↑3 ↓1")
+})
+
+test("parsePluginVersion, parseCliVersionOutput, and isCliOutdated handle version checks safely", () => {
+  assert.equal(Model.parsePluginVersion('{"version":"0.3.0"}'), "0.3.0")
+  assert.equal(Model.parsePluginVersion("not json"), "")
+  assert.equal(Model.parseCliVersionOutput("gdrive-sync 0.3.0\n"), "0.3.0")
+  assert.equal(Model.parseCliVersionOutput("gdrive-sync 0.3.1-dev"), "0.3.1-dev")
+  assert.equal(Model.parseCliVersionOutput(""), "")
+  // Unknown/empty CLI version never triggers a false-positive update loop
+  assert.equal(Model.isCliOutdated("", "0.3.0"), false)
+  assert.equal(Model.isCliOutdated("0.2.0", "0.3.0"), true)
+  assert.equal(Model.isCliOutdated("0.3.0", "0.3.1"), true)
+  // Same, newer, or local dev builds of same version should not prompt
+  assert.equal(Model.isCliOutdated("0.3.0", "0.3.0"), false)
+  assert.equal(Model.isCliOutdated("0.3.0-dev", "0.3.0"), false)
+  assert.equal(Model.isCliOutdated("0.3.0-1-gabcdef-dirty", "0.3.0"), false)
+  assert.equal(Model.isCliOutdated("0.4.0", "0.3.0"), false)
+  assert.equal(Model.isCliOutdated("0.2.0", ""), false)
+})
+
+test("parseProbeOutput separates resolved binary path from JSON payload", () => {
+  const probed = Model.parseProbeOutput('/home/josh/.local/bin/gdrive-sync\n{"configured":true}\n')
+  assert.equal(probed.binary, "/home/josh/.local/bin/gdrive-sync")
+  assert.equal(probed.payload, '{"configured":true}\n')
+
+  const plainJson = Model.parseProbeOutput('{\n  "configured": true\n}\n')
+  assert.equal(plainJson.binary, "")
+  assert.equal(plainJson.payload, '{\n  "configured": true\n}\n')
+
+  const onlyBinary = Model.parseProbeOutput("/home/josh/.local/bin/gdrive-sync\n")
+  assert.equal(onlyBinary.binary, "/home/josh/.local/bin/gdrive-sync")
+  assert.equal(onlyBinary.payload, "")
+
+  const spacedPath = Model.parseProbeOutput('/home/my  user/.local/bin/gdrive-sync\n{"configured":false}\n')
+  assert.equal(spacedPath.binary, "/home/my  user/.local/bin/gdrive-sync")
+  assert.equal(spacedPath.payload, '{"configured":false}\n')
 })

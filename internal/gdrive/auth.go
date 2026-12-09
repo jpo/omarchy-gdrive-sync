@@ -100,6 +100,14 @@ func defaultOpenBrowser(targetURL string) error {
 	return cmd.Start()
 }
 
+// OpenGoogleConsoleURL opens a validated HTTPS Google Cloud Console URL in the user's browser.
+func OpenGoogleConsoleURL(targetURL string) error {
+	if err := validateGoogleEndpoint(targetURL); err != nil {
+		return err
+	}
+	return defaultOpenBrowser(targetURL)
+}
+
 // PerformInteractiveLogin executes the Desktop OAuth 2.0 PKCE loopback flow, exchanges the code
 // for tokens, verifies Google Drive access via about.get, and atomically persists the 0600 session.
 func PerformInteractiveLogin(ctx context.Context, opts LoginOptions) (*PersistedSession, error) {

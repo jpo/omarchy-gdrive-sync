@@ -10,7 +10,9 @@ Item {
   property bool panelOpen: false
   property var catalog: null
 
-  property bool installed: true
+  property bool installed: false
+  property string cliVersion: ""
+  property string pluginVersion: ""
   property bool configured: false
   property string accountEmail: ""
   property string localDir: ""
@@ -29,6 +31,8 @@ Item {
 
   property int _desired: -1
   readonly property bool running: serviceState === "active"
+  readonly property bool serviceNotInstalled: serviceState === "not-installed"
+  readonly property bool cliOutdated: hasLoaded && installed && pluginVersion !== "" && Model.isCliOutdated(cliVersion, pluginVersion)
   readonly property bool active: _desired === -1 ? running : (_desired === 1)
   readonly property bool busy: statusProcess.running || logsProcess.running || controlProcess.running
   readonly property string overallState: Model.deriveOverallState({
@@ -37,6 +41,7 @@ Item {
     liveState: liveState,
     lastRunStatus: lastRun ? lastRun.status : "",
     sessionPresent: sessionPresent,
+    serviceState: serviceState,
     active: active
   })
   readonly property bool syncing: overallState === "syncing"
@@ -56,11 +61,14 @@ Item {
     return (Quickshell.env("HOME") || "") + "/.local/state"
   }
   readonly property string statusFilePath: stateHome + "/gdrive-sync/status.json"
+  readonly property string _statusProbeScript:
+    'bin=""; if [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/gdrive-sync" ] && [ -x "$HOME/.local/bin/gdrive-sync" ]; then bin="$HOME/.local/bin/gdrive-sync"; else bin="$(command -v gdrive-sync 2>/dev/null || true)"; fi; [ -n "$bin" ] || exit 127; printf "%s\\n" "$bin"; exec "$bin" status --json --limit 25'
   property string cliBinary: "gdrive-sync"
-  property bool _triedLocalBin: false
+  property bool _versionProbed: false
 
   property string _statusOutput: ""
   property string _statusError: ""
+  property string _versionOutput: ""
   property string _logsOutput: ""
   property string _logsError: ""
   property string _controlOutput: ""
@@ -93,7 +101,10 @@ Item {
     _refreshPending = false
     _statusOutput = ""
     _statusError = ""
-    statusProcess.command = [cliBinary, "status", "--json", "--limit", "25"]
+    // Run via sh so missing binaries exit cleanly with 127 (firing onExited)
+    // instead of failing at QProcess spawn time, and check ~/.local/bin first
+    // to match bootstrap.sh's install path.
+    statusProcess.command = ["sh", "-c", _statusProbeScript]
     statusProcess.running = true
     if (includeLogs === true || panelOpen) {
       refreshLogs()
@@ -101,7 +112,7 @@ Item {
   }
 
   function refreshLogs() {
-    if (!installed || logsProcess.running) return
+    if (!hasLoaded || !installed || logsProcess.running) return
     _logsOutput = ""
     _logsError = ""
     logsProcess.command = [cliBinary, "service", "logs", "--json", "-n", String(logLines)]
@@ -136,6 +147,17 @@ Item {
     }
     installed = true
     hasLoaded = true
+    if (parsed.cliVersion && parsed.cliVersion !== "") {
+      cliVersion = parsed.cliVersion
+      _versionProbed = true
+    } else if (!_versionProbed && !versionProcess.running) {
+      // Older CLI releases (e.g. v0.2.0) omit `version` from `status --json`;
+      // fall back once to `gdrive-sync version` so matching versions are never flagged outdated.
+      _versionProbed = true
+      _versionOutput = ""
+      versionProcess.command = [cliBinary, "version"]
+      versionProcess.running = true
+    }
     configured = parsed.configured
     accountEmail = parsed.accountEmail
     localDir = parsed.localDir
@@ -167,12 +189,29 @@ Item {
     }
   }
 
+  function enableService() {
+    if (!installed || controlProcess.running) return
+    _desired = 1
+    _controlOutput = ""
+    _controlError = ""
+    lastError = ""
+    actionStatus = tr("status.enablingService", "Enabling background sync…")
+    actionStatusTimer.restart()
+    controlProcess.command = [cliBinary, "service", "install", "--enable"]
+    controlProcess.running = true
+  }
+
   function toggleService() {
     if (!installed || controlProcess.running) return
     var nextActive = !active
+    if (nextActive && serviceNotInstalled) {
+      enableService()
+      return
+    }
     _desired = nextActive ? 1 : 0
     _controlOutput = ""
     _controlError = ""
+    lastError = ""
     controlProcess.command = [cliBinary, "service", nextActive ? "start" : "stop"]
     controlProcess.running = true
   }
@@ -202,11 +241,46 @@ Item {
   }
 
   function openSetup() {
-    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " init"])
+    if (cliOutdated) {
+      _runBootstrap("--upgrade --setup")
+      return
+    }
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " setup"])
+  }
+
+  function _runBootstrap(extraArgs) {
+    var scriptUrl = String(Qt.resolvedUrl("bootstrap.sh"))
+    var scriptPath = scriptUrl.indexOf("file://") === 0 ? decodeURIComponent(scriptUrl.substring(7)) : scriptUrl
+    if (scriptPath === "") return
+    var cmd = "bash " + Model.shellQuote(scriptPath)
+    if (extraArgs && extraArgs !== "") cmd += " " + extraArgs
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", cmd])
+  }
+
+  function openInstall() {
+    _versionProbed = false
+    _runBootstrap("")
+  }
+
+  function openUpgrade() {
+    _versionProbed = false
+    _runBootstrap("--upgrade")
   }
 
   function openLiveLogs() {
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " service logs -f"])
+  }
+
+  // Read the plugin's own version from manifest.json once to detect CLI/plugin version mismatches.
+  FileView {
+    id: manifestFile
+    path: {
+      var u = String(Qt.resolvedUrl("../manifest.json"))
+      return u.indexOf("file://") === 0 ? decodeURIComponent(u.substring(7)) : u
+    }
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.pluginVersion = Model.parsePluginVersion(text())
   }
 
   // Watch status.json reactively so daemon state changes appear immediately with zero polling.
@@ -275,29 +349,53 @@ Item {
     onExited: function(exitCode) {
       var stdout = String(statusStdout.text || root._statusOutput || "")
       var stderr = String(statusStderr.text || root._statusError || "")
-      if (exitCode === 0) {
-        root.applyStatus(stdout)
-      } else if (!root._triedLocalBin) {
-        // Retry once via ~/.local/bin/gdrive-sync in case shell PATH omits ~/.local/bin.
-        root._triedLocalBin = true
-        let home = Quickshell.env("HOME") || ""
-        if (home !== "") {
-          root.cliBinary = home + "/.local/bin/gdrive-sync"
-          root.refresh(root.panelOpen)
-          return
+      var probed = Model.parseProbeOutput(stdout)
+      if (probed.binary !== "") {
+        if (probed.binary !== root.cliBinary) {
+          root._versionProbed = false
         }
+        root.cliBinary = probed.binary
+      }
+      if (exitCode === 0) {
+        var wasInstalled = root.installed
+        root.applyStatus(probed.payload)
+        if (!wasInstalled && root.panelOpen) {
+          root.refreshLogs()
+        }
+      } else if (exitCode === 127) {
+        root.cliBinary = "gdrive-sync"
         root.installed = false
+        root.configured = false
+        root.sessionPresent = false
+        root.cliVersion = ""
+        root._versionProbed = false
+        root.serviceState = "not-installed"
+        root.lastError = ""
         root.hasLoaded = true
       } else {
-        let combined = Model.cleanPlainText(stderr || stdout, 160)
-        if (combined === "" || exitCode === 127) {
+        let combined = Model.cleanPlainText(stderr || probed.payload, 160)
+        if (probed.binary === "" && combined === "") {
           root.installed = false
         } else {
-          root.lastError = combined
+          root.installed = true
+          root.lastError = combined || root.tr("status.readFailed", "Failed to read gdrive-sync status")
         }
         root.hasLoaded = true
       }
       if (root._refreshPending) root.refresh(root.panelOpen)
+    }
+  }
+
+  Process {
+    id: versionProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: versionStdout; waitForEnd: true; onStreamFinished: root._versionOutput = text }
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        var ver = Model.parseCliVersionOutput(String(versionStdout.text || root._versionOutput || ""))
+        if (ver !== "") root.cliVersion = ver
+      }
     }
   }
 
@@ -325,9 +423,10 @@ Item {
       var stdout = Model.cleanPlainText(String(controlStdout.text || root._controlOutput || ""), 160)
       if (exitCode !== 0) {
         root._desired = -1
+        root.actionStatus = ""
         root.lastError = stderr || stdout || root.tr("status.commandFailed", "Service command failed")
-        root.actionStatus = root.lastError
-        actionStatusTimer.restart()
+      } else {
+        root.lastError = ""
       }
       settleTimer.ticks = 0
       settleTimer.restart()
