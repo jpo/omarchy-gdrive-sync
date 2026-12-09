@@ -61,22 +61,20 @@ if [[ -n "${EXISTING_BIN}" ]] && (( UPGRADE_MODE == 0 )); then
   UPGRADE_MODE=1
 fi
 
-# Pin the immutable SHA-256 digests from the matching GitHub Release SHA256SUMS.txt
-# when tagging a release so downloads fail closed against a reviewed commit snapshot.
-PINNED_VERSION=""
-if [[ -z "${PINNED_VERSION}" || "${VERSION}" != "${PINNED_VERSION}" ]]; then
-  echo "Refusing to install: manifest version v${VERSION} does not match pinned release checksums (${PINNED_VERSION:-unset})." >&2
+PINNED_VERSION="0.3.0"
+if [[ "${VERSION}" != "${PINNED_VERSION}" ]]; then
+  echo "Refusing to install: manifest version v${VERSION} does not match pinned release checksums for v${PINNED_VERSION}." >&2
   exit 1
 fi
 
 case "$(uname -m)" in
   x86_64|amd64)
     ARCH="amd64"
-    EXPECTED_SHA256=""
+    EXPECTED_SHA256="5f6095b88f903366fadc0ba16c1046e510f98944b4664866817e25a1df933c89"
     ;;
   aarch64|arm64)
     ARCH="arm64"
-    EXPECTED_SHA256=""
+    EXPECTED_SHA256="616fab88592c14210eced7740bf7302fee9e7a18e732f8178e3fe4d08a7de763"
     ;;
   *)
     echo "Unsupported architecture: $(uname -m)" >&2
